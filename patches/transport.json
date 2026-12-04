@@ -94,7 +94,7 @@
     },
     {
       "id": "btls-quic-interface",
-      "source": "https://github.com/0x676e67/btls/commit/3c1dd080ba617d78c63cd09285d2ce31abcdcbf9",
+      "source": "https://github.com/0x676e67/btls/commit/bfa08724cc51908c0697129ae73951361ec1a662",
       "crates": [
         "wreq 0.16.4"
       ],
@@ -132,7 +132,7 @@
   ],
   "tls": {
     "source": "https://github.com/0x676e67/btls",
-    "revision": "3c1dd080ba617d78c63cd09285d2ce31abcdcbf9",
+    "revision": "bfa08724cc51908c0697129ae73951361ec1a662",
     "crates": [
       "btls",
       "btls-sys"
