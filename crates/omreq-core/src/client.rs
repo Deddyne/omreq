@@ -166,6 +166,21 @@ pub struct ClientConfig {
     /// Whether a profile with an HTTP/3 block may use it. `false` keeps every request on TCP.
     #[serde(default = "enabled")]
     pub http3: bool,
+    /// Idle pool timeout for pooled TCP connections in milliseconds. `None` disables
+    /// idle expiration; defaults to 30 000 ms when omitted.
+    #[serde(default = "default_idle_connection_timeout_ms")]
+    pub idle_connection_timeout_ms: Option<u64>,
+    /// Optional HTTP/2 PING keep-alive interval in milliseconds. Disabled (`None`) by
+    /// default so wire traffic stays faithful to Chrome unless opted into.
+    #[serde(default)]
+    pub http2_keep_alive_interval_ms: Option<u64>,
+    /// Timeout in milliseconds waiting for an HTTP/2 keep-alive PING ACK before closing
+    /// the connection (defaults to 20 000 ms when `http2_keep_alive_interval_ms` is set).
+    #[serde(default)]
+    pub http2_keep_alive_timeout_ms: Option<u64>,
+    /// Whether HTTP/2 keep-alive PING frames are also sent while no streams are active.
+    #[serde(default)]
+    pub http2_keep_alive_while_idle: bool,
 }
 /// One proxy route. `scope` selects target schemes (`all`, `http`, `https`);
 /// `url` is `http`, `https`, `socks4`, `socks4a`, `socks5` or `socks5h`,
@@ -212,6 +227,9 @@ impl ProxyConfig {
 fn enabled() -> bool {
     true
 }
+fn default_idle_connection_timeout_ms() -> Option<u64> {
+    Some(30_000)
+}
 fn cookie_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -234,6 +252,15 @@ impl ClientConfig {
             || self.max_aggregate_buffered_response_bytes > 2147483647
             || self.connect_ms == 0
             || self.connect_ms > 2147483647
+            || self
+                .idle_connection_timeout_ms
+                .is_some_and(|ms| ms == 0 || ms > 2147483647)
+            || self
+                .http2_keep_alive_interval_ms
+                .is_some_and(|ms| ms == 0 || ms > 2147483647)
+            || self
+                .http2_keep_alive_timeout_ms
+                .is_some_and(|ms| ms == 0 || ms > 2147483647)
         {
             return Err(Error::new(
                 "ERR_INVALID_ARGUMENT",
@@ -682,6 +709,14 @@ impl CoreClient {
         let http1 = emulation.http1_options.get_or_insert_default();
         http1.h1_max_buf_size = Some(BRIDGE_BYTES);
         http1.h1_read_buf_exact_size = None;
+        if let Some(interval_ms) = config.http2_keep_alive_interval_ms {
+            let http2 = emulation.http2_options.get_or_insert_default();
+            http2.keep_alive_interval = Some(Duration::from_millis(interval_ms));
+            if let Some(timeout_ms) = config.http2_keep_alive_timeout_ms {
+                http2.keep_alive_timeout = Duration::from_millis(timeout_ms);
+            }
+            http2.keep_alive_while_idle = config.http2_keep_alive_while_idle;
+        }
         let scheduler = Scheduler::new(
             config.max_active_operations,
             config.max_queued_operations,
@@ -712,7 +747,7 @@ impl CoreClient {
             // still hold TCP capacity; Connections evicts them on demand.
             .pool_max_idle_per_host(config.max_connections_per_origin)
             .pool_max_size(config.max_connections)
-            .pool_idle_timeout(Duration::from_secs(30));
+            .pool_idle_timeout(config.idle_connection_timeout_ms.map(Duration::from_millis));
         for proxy in &config.proxies {
             builder = builder.proxy(proxy.build()?);
         }
@@ -949,6 +984,37 @@ impl CoreClient {
             Ok(Value::Null)
         })
         .map(|_| ())
+    }
+    pub fn export_cookies(&self) -> Result<Value> {
+        self.cookie_access(|jar| Ok(json!(jar.export_all(cookie_now()))))
+    }
+    pub fn import_cookies(&self, raw: &str) -> Result<()> {
+        let records: Vec<crate::cookies::CookieRecord> =
+            serde_json::from_str(raw).map_err(|_| {
+                Error::new(
+                    "ERR_INVALID_COOKIE",
+                    "configuration",
+                    "Invalid cookie records payload",
+                )
+            })?;
+        self.cookie_access(|jar| {
+            jar.import_cookies(records, cookie_now())?;
+            Ok(Value::Null)
+        })
+        .map(|_| ())
+    }
+    pub async fn evict_idle_connections(&self) -> Result<()> {
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return Err(Error::new("ERR_CLIENT_CLOSED", "queue", "Client is closed"));
+        }
+        if let Some(h3) = &self.inner.http3 {
+            h3.evict_idle();
+        }
+        self.inner
+            .connections
+            .evict_idle_and_wait(Duration::from_secs(2))
+            .await;
+        Ok(())
     }
     pub async fn close(&self) -> Result<()> {
         let operations = {
@@ -2224,6 +2290,10 @@ mod tests {
                 proxies: Vec::new(),
                 resolve: Default::default(),
                 http3: true,
+                idle_connection_timeout_ms: Some(30_000),
+                http2_keep_alive_interval_ms: None,
+                http2_keep_alive_timeout_ms: None,
+                http2_keep_alive_while_idle: false,
             },
         )
         .unwrap()

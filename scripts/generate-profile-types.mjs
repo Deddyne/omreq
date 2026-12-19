@@ -4,7 +4,7 @@ import Ajv from 'ajv';
 import standaloneCode from 'ajv/dist/standalone/index.js';
 import { compileFromFile } from 'json-schema-to-typescript';
 import { nativeDirs } from './native-target.mjs';
-import { chromeProfiles } from './profile-catalog.mjs';
+import { chromeProfiles, latestChrome } from './profile-catalog.mjs';
 
 const source = 'profiles/profile-v1.schema.json';
 const generated = await compileFromFile(source, {
@@ -23,12 +23,20 @@ await writeFile(
   'packages/omreq/src/bundled-profiles.json',
   `${JSON.stringify(bundled, null, 2)}\n`,
 );
-const aliases = { chrome: chrome.at(-1).name };
+const latest = latestChrome();
+const latestMac = latestChrome('macos');
+const latestWin = latestChrome('windows');
+const aliases = {
+  chrome: latest.name,
+  ...(latestMac ? { 'chrome-macos': latestMac.name } : {}),
+  ...(latestWin ? { 'chrome-win': latestWin.name } : {}),
+};
 for (const [name, profile] of Object.entries(bundled)) {
   aliases[name] = name;
   aliases[profile.id] = name;
 }
-const names = ['chrome', ...Object.keys(bundled)].map((n) => `'${n}'`).join(' | ');
+const publicAliases = Object.keys(aliases).filter((k) => !k.includes('/') && !(k in bundled));
+const names = [...publicAliases, ...Object.keys(bundled)].map((n) => `'${n}'`).join(' | ');
 await writeFile(
   'packages/omreq/src/bundled-names.ts',
   `/* Generated from profiles/ by scripts/generate-profile-types.mjs. Run pnpm generate. */

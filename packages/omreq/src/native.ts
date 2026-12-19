@@ -1,5 +1,4 @@
 import { createRequire } from 'node:module';
-import { isMainThread } from 'node:worker_threads';
 import bridgeVersion from './bridge-version.json';
 import { OmreqError } from './errors.js';
 import packageVersion from './version.json';
@@ -56,7 +55,10 @@ export interface NativeClient {
   bufferBudget(): NativeBufferBudget;
   setCookie(value: string, url: string): void;
   getCookies(url: string): string;
+  exportCookies(): string;
+  importCookies(records: string): void;
   clearCookies(): void;
+  evictIdleConnections(): Promise<void>;
 }
 export interface NativeBufferBudget {
   reserve(bytes: number): void;
@@ -100,15 +102,53 @@ function isMusl(): boolean {
 }
 let loaded: NativeModule | undefined;
 let build: NativeBuild | undefined;
-const localRequire = createRequire(__filename);
+let localRequireCache: NodeRequire | undefined;
+function getLocalRequire(): NodeRequire {
+  localRequireCache ??= createRequire(__filename);
+  return localRequireCache;
+}
+function isBunCompiled(): boolean {
+  const main = (globalThis as { Bun?: { main?: unknown } }).Bun?.main;
+  return (
+    typeof main === 'string' && (/^\/\$bunfs\//.test(main) || /^[A-Za-z]:[\\/]~BUN[\\/]/.test(main))
+  );
+}
+function isNotFoundError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const code = (error as { code?: unknown }).code;
+  if (code === 'MODULE_NOT_FOUND' || code === 'ERR_MODULE_NOT_FOUND') return true;
+  const message = (error as { message?: unknown }).message;
+  return typeof message === 'string' && /Cannot find (module|package)/i.test(message);
+}
+function loadStaticNative(): { module?: NativeModule; error?: unknown } {
+  // Branch directly on process.platform and process.arch with literal require()
+  // specifiers inside try/catch so `bun build --compile` (including `--aot`)
+  // dead-code-eliminates other platforms and embeds only the matching addon.
+  if (process.platform === 'darwin' && process.arch === 'arm64') {
+    try {
+      return { module: require('@omreq/darwin-arm64') as NativeModule };
+    } catch (error) {
+      return { error };
+    }
+  }
+  if (process.platform === 'linux' && process.arch === 'x64') {
+    try {
+      return { module: require('@omreq/linux-x64-gnu') as NativeModule };
+    } catch (error) {
+      return { error };
+    }
+  }
+  if (process.platform === 'win32' && process.arch === 'x64') {
+    try {
+      return { module: require('@omreq/win32-x64-msvc') as NativeModule };
+    } catch (error) {
+      return { error };
+    }
+  }
+  return {};
+}
 export function loadNative(): NativeModule {
   if (loaded) return loaded;
-  if (!isMainThread)
-    throw new OmreqError(
-      'ERR_UNSUPPORTED_RUNTIME',
-      'native-load',
-      'Workers are outside the qualified runtime scope',
-    );
   const target = `${process.platform}-${process.arch}`;
   const nativePackage = NATIVE_PACKAGES[target];
   if (nativePackage === undefined)
@@ -131,27 +171,58 @@ export function loadNative(): NativeModule {
     );
   if (!(Number(process.versions.napi) >= 8))
     throw new OmreqError('ERR_UNSUPPORTED_RUNTIME', 'native-load', 'Node-API 8 is required');
-  let entry: string;
-  try {
-    entry = localRequire.resolve(nativePackage);
-  } catch (cause) {
-    throw new OmreqError(
-      'ERR_NATIVE_NOT_FOUND',
-      'native-load',
-      `Install the matching optional package ${nativePackage}@${VERSION}`,
-      { cause },
-    );
+  let module: NativeModule | undefined;
+  if (isBunCompiled()) {
+    const staticResult = loadStaticNative();
+    if (staticResult.module) module = staticResult.module;
+    else if (staticResult.error !== undefined && !isNotFoundError(staticResult.error))
+      throw new OmreqError(
+        'ERR_NATIVE_LOAD',
+        'native-load',
+        'The native binary could not be loaded by the dynamic linker',
+        { cause: staticResult.error },
+      );
   }
-  let module: NativeModule;
-  try {
-    module = localRequire(entry) as NativeModule;
-  } catch (cause) {
-    throw new OmreqError(
-      'ERR_NATIVE_LOAD',
-      'native-load',
-      'The native binary could not be loaded by the dynamic linker',
-      { cause },
-    );
+  if (!module) {
+    const localRequire = getLocalRequire();
+    let entry: string | undefined;
+    let resolveCause: unknown;
+    try {
+      entry = localRequire.resolve(nativePackage);
+    } catch (cause) {
+      resolveCause = cause;
+    }
+    if (entry !== undefined) {
+      try {
+        module = localRequire(entry) as NativeModule;
+      } catch (cause) {
+        throw new OmreqError(
+          'ERR_NATIVE_LOAD',
+          'native-load',
+          'The native binary could not be loaded by the dynamic linker',
+          { cause },
+        );
+      }
+    } else {
+      const staticResult = loadStaticNative();
+      if (staticResult.module) {
+        module = staticResult.module;
+      } else if (staticResult.error !== undefined && !isNotFoundError(staticResult.error)) {
+        throw new OmreqError(
+          'ERR_NATIVE_LOAD',
+          'native-load',
+          'The native binary could not be loaded by the dynamic linker',
+          { cause: staticResult.error },
+        );
+      } else {
+        throw new OmreqError(
+          'ERR_NATIVE_NOT_FOUND',
+          'native-load',
+          `Install the matching optional package ${nativePackage}@${VERSION}`,
+          { cause: resolveCause },
+        );
+      }
+    }
   }
   let info: NativeBuild;
   try {

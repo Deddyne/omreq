@@ -1,11 +1,10 @@
 // Controlled local qualification only. This records first-flight TLS, not browser fidelity.
 
-import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import { join } from 'node:path';
-import { launchReferenceChrome } from '../fixtures/chrome.mjs';
+import { installedChromeVersion, launchReferenceChrome } from '../fixtures/chrome.mjs';
 import { normalizedClientHello, parseClientHello } from '../fixtures/clienthello.mjs';
 import { createClient, getRuntimeInfo, parseProfile } from '../packages/omreq/dist/index.mjs';
 
@@ -80,11 +79,7 @@ const report = {
   capturedAt: new Date().toISOString(),
   scenario:
     'First connection to controlled loopback TCP listener; no TLS session, no external origin, no browser certificate bypass',
-  chromeVersion: execFileSync(
-    'defaults',
-    ['read', '/Applications/Google Chrome.app/Contents/Info', 'CFBundleShortVersionString'],
-    { encoding: 'utf8' },
-  ).trim(),
+  chromeVersion: installedChromeVersion(),
   runtime: getRuntimeInfo(),
   reference: reference.parsed,
   candidate: candidate.parsed,

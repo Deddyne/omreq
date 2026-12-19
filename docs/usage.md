@@ -16,8 +16,10 @@ All examples are TypeScript (ESM). CommonJS works the same way through
 - [DNS overrides](#dns-overrides)
 - [HTTP/3](#http3)
 - [Limits and statistics](#limits-and-statistics)
+- [Connection lifecycle](#connection-lifecycle)
 - [TLS and certificates](#tls-and-certificates)
 - [Profiles](#profiles)
+- [Bun standalone executables and worker threads](#bun-standalone-executables-and-worker-threads)
 
 ## Client lifecycle
 
@@ -81,12 +83,41 @@ await client.get('search?lang=en', {
 });
 ```
 
-Headers can be a plain object, name/value pairs, `Headers` or `Map`. Request headers
-override client headers; `null` removes an inherited header:
+Headers can be a plain object, name/value pairs, `Headers` or `Map`. By default
+(`headersMode: 'merge'`), request headers override matching names while keeping the
+order of inherited profile/client headers, and `null` removes an inherited header:
 
 ```ts
 await client.get('report.csv', {
   headers: { accept: 'text/csv', 'user-agent': null },
+});
+```
+
+To control the exact HTTP/2 and HTTP/3 wire header order per request without inheriting
+the profile's navigation headers (`upgrade-insecure-requests`, `sec-fetch-user`,
+`priority`) or losing `verification: 'bundled-verified'`, pass `headersMode: 'replace'`
+with an ordered `[name, value][]` array (also supported on `createClient` to replace
+`profile.headers` for the whole client):
+
+```ts
+await client.post('https://example.com/api/items', {
+  headersMode: 'replace',
+  decompress: true,
+  headers: [
+    ['sec-ch-ua-platform', '"Windows"'],
+    ['user-agent', 'Mozilla/5.0 ...'],
+    ['accept', '*/*'],
+    ['content-type', 'application/json'],
+    ['origin', 'https://example.com'],
+    ['sec-fetch-site', 'same-origin'],
+    ['sec-fetch-mode', 'cors'],
+    ['sec-fetch-dest', 'empty'],
+    ['referer', 'https://example.com/app'],
+    ['accept-encoding', 'gzip, deflate, br, zstd'],
+    ['accept-language', 'en-US,en;q=0.9'],
+    ['priority', 'u=1, i'],
+  ],
+  json: { name: 'Ada' },
 });
 ```
 
@@ -143,8 +174,11 @@ for (const [name, value] of res.headers) console.log(name, value);
 
 Compressed bodies (gzip, deflate, br, zstd) are decoded automatically. Then
 `res.decoded` is `true`, `res.headers` omits `content-encoding`/`content-length`, and
-`res.originalHeaders` keeps them. Disable with `decompress: false`, or by sending
-your own `accept-encoding`.
+`res.originalHeaders` keeps them. Disable with `decompress: false`, or by sending your
+own `accept-encoding` while leaving `decompress` unset. Passing `decompress: true`
+explicitly (on the request or the client) always decodes the response even when
+`accept-encoding` is set explicitly (for example to control wire header order with
+`headersMode: 'replace'`).
 
 ## Request bodies
 
@@ -274,10 +308,20 @@ await client.get('https://example.com/account'); // sends the session cookie
 
 await client.cookies.setCookie('theme=dark; Path=/; Secure', 'https://example.com');
 const cookies = await client.cookies.getCookies('https://example.com/');
+
+// Persist and restore the entire jar (e.g. in SQLite) across clients:
+const snapshot = await client.cookies.exportAll();
+await otherClient.cookies.importCookies(snapshot);
+
 await client.cookies.clear();
 ```
 
-An explicit `cookie` request header overrides jar values for that request.
+`exportAll()` returns every non-expired `CookieRecord` across all domains in creation
+order. `importCookies(records)` validates every record atomically (skipping already-expired
+records) before inserting them. Automatic jar cookies are placed in Chrome's wire position
+(after `accept-language` and before `priority` on HTTP/2 and HTTP/3, and in `Cookie`'s
+canonical slot on HTTP/1). An explicit `cookie` request header overrides jar values for
+that request.
 
 ## Errors
 
@@ -378,8 +422,8 @@ HTTP/3 when the server offers it:
 
 - after a response carries `Alt-Svc: h3=":443"`, later requests to that origin use QUIC;
 - before the first request to a host on port 443, a DNS HTTPS record (RFC 9460) that lists
-  `h3` is enough. It is asked from the system's name servers (`/etc/resolv.conf`); on
-  Windows only Alt-Svc is used.
+  `h3` is enough. System name servers are read from `/etc/resolv.conf` on macOS/Linux and
+  from active adapters via `GetAdaptersAddresses` on Windows.
 
 ```ts
 const res = await client.get('https://www.example.com/');
@@ -443,6 +487,27 @@ console.log(stats.origins); // per-origin active and waiting counts
 console.log(client.getInfo()); // profile, engine build, state
 ```
 
+## Connection lifecycle
+
+Pooled TCP connections expire after 30 seconds of idleness by default. Configure the pool
+idle timeout or opt into HTTP/2 PING keep-alive frames on the client:
+
+```ts
+const client = createClient({
+  idleConnectionTimeoutMs: 15_000, // or null to disable idle expiration
+  http2KeepAliveIntervalMs: 30_000, // disabled by default to preserve Chrome wire traffic
+  http2KeepAliveTimeoutMs: 10_000,
+  http2KeepAliveWhileIdle: true,
+});
+
+// Close all idle pooled TCP and HTTP/3 connections without affecting in-flight requests
+// or closing the client (for example after rotating an upstream proxy session):
+await client.evictIdleConnections();
+```
+
+`http2KeepAliveIntervalMs` is disabled by default so idle connections do not emit periodic
+HTTP/2 PING frames that differ from Chrome's wire behavior.
+
 ## TLS and certificates
 
 Certificates and hostnames are always verified. Trust an extra CA (for example a
@@ -466,8 +531,10 @@ groups and extensions, HTTP/2 settings and pseudo-header order, HTTP/1 header ca
 default headers. Pick a bundled one by name:
 
 ```ts
-createClient(); // 'chrome': the newest bundled Chrome (Chrome 158)
-createClient({ profile: 'chrome158' }); // an exact version
+createClient(); // 'chrome': the newest bundled Chrome (Chrome 159 on Windows)
+createClient({ profile: 'chrome-win' }); // newest Windows Chrome ('chrome159-win')
+createClient({ profile: 'chrome-macos' }); // newest macOS Chrome ('chrome158')
+createClient({ profile: 'chrome159-win' }); // an exact version and platform
 createClient({ profile: 'neutral' }); // no browser emulation
 ```
 
@@ -498,3 +565,31 @@ const profile = defineProfile({
 
 const client = createClient({ profile });
 ```
+
+## Bun standalone executables and worker threads
+
+**`bun build --compile` (including `--aot`).** The native loader uses platform-branched
+static `require()` calls so `bun build --compile` and `bun build --compile --aot` embed
+the installed `@omreq/<platform>` addon automatically without failing on uninstalled
+optional packages for other operating systems:
+
+```bash
+bun build --compile --aot --outfile=app ./src/index.ts
+```
+
+For cross-compilation (`--target=bun-linux-x64`, `--target=bun-darwin-arm64`,
+`--target=bun-windows-x64`) or explicit native addon paths, use the official
+`omreq/bun-plugin` subpath:
+
+```ts
+import { omreqBunPlugin } from 'omreq/bun-plugin';
+
+await Bun.build({
+  entrypoints: ['./src/index.ts'],
+  compile: { target: 'bun-windows-x64', outfile: './app.exe' },
+  plugins: [omreqBunPlugin({ target: 'win32-x64', nativePath: './omreq.node' })],
+});
+```
+
+**`worker_threads`.** `createClient()` works in both Node.js and Bun `worker_threads`; each
+worker thread owns its own clients and shares the native completion runtime safely.

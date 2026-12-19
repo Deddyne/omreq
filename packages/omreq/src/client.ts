@@ -3,6 +3,7 @@ import { performance } from 'node:perf_hooks';
 import { invalid, keys, nativeError, OmreqError, positive } from './errors.js';
 import {
   type HeaderInput,
+  type HeadersMode,
   headerGroups,
   headerOverrideNames,
   mergeOnto,
@@ -54,6 +55,15 @@ export interface RedirectOptions {
 export interface RequestOptions extends RedirectOptions {
   method?: string;
   headers?: HeaderInput;
+  /**
+   * How `headers` combine with the profile and client headers.
+   * - `'merge'` (default): request headers override matching names while keeping
+   *   the inherited order of existing profile/client headers.
+   * - `'replace'`: ignores profile and client headers for this request and sends
+   *   only `headers` in the exact order given (on HTTP/2 and HTTP/3) without
+   *   losing `verification: 'bundled-verified'`.
+   */
+  headersMode?: HeadersMode;
   body?: BodyInput;
   json?: unknown;
   form?: URLSearchParams | readonly (readonly [string, string])[];
@@ -64,9 +74,11 @@ export interface RequestOptions extends RedirectOptions {
   maxBufferedResponseBytes?: number;
   /**
    * Transparently decode gzip, deflate, br and (where the runtime supports it)
-   * zstd response bodies. Defaults to the client option, which defaults to
-   * true. Bodies are never decoded when `accept-encoding` is set explicitly in
-   * client or request headers.
+   * zstd response bodies. When omitted on both the client and the request,
+   * decoding is enabled automatically unless `accept-encoding` is set
+   * explicitly in client or request headers. Setting `decompress: true`
+   * explicitly (on the request or the client) always decodes the response even
+   * when `accept-encoding` is supplied explicitly.
    */
   decompress?: boolean;
 }
@@ -103,6 +115,13 @@ export interface ClientOptions extends RedirectOptions {
   profile?: ProfileName | ProfileV1;
   baseUrl?: string | URL;
   headers?: HeaderInput;
+  /**
+   * How client `headers` combine with the profile's default headers.
+   * - `'merge'` (default): client headers override matching profile headers.
+   * - `'replace'`: client headers replace `profile.headers` completely while
+   *   keeping `verification: 'bundled-verified'`.
+   */
+  headersMode?: HeadersMode;
   ca?: string;
   trustStore?: 'bundled' | 'chromium';
   /**
@@ -121,8 +140,33 @@ export interface ClientOptions extends RedirectOptions {
   maxBufferedResponseBytes?: number;
   maxAggregateBufferedResponseBytes?: number;
   connectMs?: number;
+  /**
+   * How long idle pooled TCP connections stay open in milliseconds. Defaults to
+   * `30_000` (30 s); `null` disables idle expiration.
+   */
+  idleConnectionTimeoutMs?: number | null;
+  /**
+   * Optional HTTP/2 PING keep-alive interval in milliseconds. Disabled
+   * (`null` / omitted) by default so wire traffic stays faithful to Chrome.
+   */
+  http2KeepAliveIntervalMs?: number | null;
+  /**
+   * Timeout waiting for an HTTP/2 keep-alive PING acknowledgement in
+   * milliseconds (defaults to `20_000` when `http2KeepAliveIntervalMs` is set).
+   */
+  http2KeepAliveTimeoutMs?: number;
+  /**
+   * Send HTTP/2 keep-alive PING frames while no streams are active (defaults to
+   * `false`; only applies when `http2KeepAliveIntervalMs` is set).
+   */
+  http2KeepAliveWhileIdle?: boolean;
   timeouts?: Timeouts;
-  /** Default for RequestOptions.decompress; true when omitted. */
+  /**
+   * Default for RequestOptions.decompress. When omitted on both the client and
+   * request, decoding is enabled automatically unless `accept-encoding` is set
+   * explicitly. Setting `decompress: true` explicitly decodes even when
+   * `accept-encoding` is supplied explicitly.
+   */
   decompress?: boolean;
 }
 export interface CloseOptions {
@@ -150,6 +194,13 @@ export interface CookieRecord {
 export interface CookieStore {
   setCookie(value: string, url: string | URL): Promise<void>;
   getCookies(url: string | URL): Promise<readonly CookieRecord[]>;
+  /** Returns every non-expired cookie across all domains, in creation order. */
+  exportAll(): Promise<readonly CookieRecord[]>;
+  /**
+   * Atomically validates and imports cookies (for example from a prior
+   * `exportAll()` snapshot). Already-expired records are skipped cleanly.
+   */
+  importCookies(records: readonly CookieRecord[]): Promise<void>;
   clear(): Promise<void>;
 }
 export interface ClientStats {
@@ -201,6 +252,7 @@ const requestKeys = [
   ...redirectKeys,
   'method',
   'headers',
+  'headersMode',
   'body',
   'json',
   'form',
@@ -217,6 +269,7 @@ const clientKeys = [
   'profile',
   'baseUrl',
   'headers',
+  'headersMode',
   'ca',
   'trustStore',
   'http3',
@@ -230,6 +283,10 @@ const clientKeys = [
   'maxBufferedResponseBytes',
   'maxAggregateBufferedResponseBytes',
   'connectMs',
+  'idleConnectionTimeoutMs',
+  'http2KeepAliveIntervalMs',
+  'http2KeepAliveTimeoutMs',
+  'http2KeepAliveWhileIdle',
   'timeouts',
   'decompress',
   'proxy',
@@ -340,6 +397,49 @@ export function proxyRoutes(option: ClientOptions['proxy']): ProxyRoute[] {
 /** Trims the cookie WSP (space and HTAB) that Set-Cookie parsing ignores. */
 function trimWsp(value: string): string {
   return value.replace(/^[ \t]+|[ \t]+$/g, '');
+}
+const COOKIE_RECORD_KEYS = [
+  'name',
+  'value',
+  'domain',
+  'path',
+  'hostOnly',
+  'secure',
+  'httpOnly',
+  'sameSite',
+  'expiresAt',
+];
+function checkCookieRecord(record: unknown): CookieRecord {
+  if (!record || typeof record !== 'object' || Array.isArray(record))
+    throw new OmreqError('ERR_INVALID_COOKIE', 'configuration', 'Cookie record must be an object');
+  const obj = record as Record<string, unknown>;
+  for (const key of Object.keys(obj))
+    if (!COOKIE_RECORD_KEYS.includes(key))
+      throw new OmreqError('ERR_INVALID_COOKIE', 'configuration', `Unknown cookie field: ${key}`);
+  const { name, value, domain, path, hostOnly, secure, httpOnly, sameSite, expiresAt } = obj;
+  if (
+    typeof name !== 'string' ||
+    typeof value !== 'string' ||
+    typeof domain !== 'string' ||
+    typeof path !== 'string' ||
+    typeof hostOnly !== 'boolean' ||
+    typeof secure !== 'boolean' ||
+    typeof httpOnly !== 'boolean' ||
+    (sameSite !== null && sameSite !== 'Strict' && sameSite !== 'Lax' && sameSite !== 'None') ||
+    (expiresAt !== null && (typeof expiresAt !== 'number' || !Number.isSafeInteger(expiresAt)))
+  )
+    throw new OmreqError('ERR_INVALID_COOKIE', 'configuration', 'Invalid cookie record');
+  return {
+    name,
+    value,
+    domain,
+    path,
+    hostOnly,
+    secure,
+    httpOnly,
+    sameSite,
+    expiresAt,
+  };
 }
 /**
  * RFC 6265bis limits: name + value up to 4096 octets (the cookie is rejected),
@@ -523,6 +623,34 @@ export class OmreqClient {
         throw nativeError(error);
       }
     },
+    exportAll: async (): Promise<readonly CookieRecord[]> => {
+      try {
+        const values = JSON.parse((await this.#cookieClient()).exportCookies()) as CookieRecord[];
+        return Object.freeze(values.map((value) => Object.freeze(value)));
+      } catch (error) {
+        throw nativeError(error);
+      }
+    },
+    importCookies: async (records: readonly CookieRecord[]): Promise<void> => {
+      if (!Array.isArray(records))
+        throw new OmreqError(
+          'ERR_INVALID_COOKIE',
+          'configuration',
+          'Cookie records must be an array',
+        );
+      if (records.length > 3000)
+        throw new OmreqError(
+          'ERR_INVALID_COOKIE',
+          'configuration',
+          'Cookie import exceeds maximum of 3000 records',
+        );
+      const checked = records.map(checkCookieRecord);
+      try {
+        (await this.#cookieClient()).importCookies(JSON.stringify(checked));
+      } catch (error) {
+        throw nativeError(error);
+      }
+    },
     clear: async (): Promise<void> => {
       try {
         (await this.#cookieClient()).clearCookies();
@@ -545,6 +673,12 @@ export class OmreqClient {
       invalid('cookies: expected a boolean');
     if (options.decompress !== undefined && typeof options.decompress !== 'boolean')
       invalid('decompress: expected a boolean');
+    if (
+      options.headersMode !== undefined &&
+      options.headersMode !== 'merge' &&
+      options.headersMode !== 'replace'
+    )
+      invalid('headersMode: expected merge or replace');
     this.#profile =
       typeof options.profile === 'string'
         ? getProfile(options.profile)
@@ -565,9 +699,17 @@ export class OmreqClient {
           'maxBufferedResponseBytes',
           'maxAggregateBufferedResponseBytes',
           'connectMs',
+          'http2KeepAliveTimeoutMs',
         ].includes(key)
       )
         positive(v, key);
+    positive(options.idleConnectionTimeoutMs, 'idleConnectionTimeoutMs', true);
+    positive(options.http2KeepAliveIntervalMs, 'http2KeepAliveIntervalMs', true);
+    if (
+      options.http2KeepAliveWhileIdle !== undefined &&
+      typeof options.http2KeepAliveWhileIdle !== 'boolean'
+    )
+      invalid('http2KeepAliveWhileIdle: expected a boolean');
     if (
       options.maxQueuedOperations !== undefined &&
       (!Number.isSafeInteger(options.maxQueuedOperations) ||
@@ -581,7 +723,7 @@ export class OmreqClient {
     if ((options.maxConnectionsPerOrigin ?? 32) > 1024)
       invalid('maxConnectionsPerOrigin: maximum is 1024');
     if ((options.maxInputChunkBytes ?? 1048576) > 1048576)
-      invalid('maxInputChunkBytes: prototype maximum is 1 MiB');
+      invalid('maxInputChunkBytes: maximum is 1 MiB');
     if (
       options.ca !== undefined &&
       (typeof options.ca !== 'string' || !options.ca.includes('-----BEGIN CERTIFICATE-----'))
@@ -598,10 +740,13 @@ export class OmreqClient {
       ...redirectPolicy(options),
       timeouts: timeouts(options.timeouts),
     };
-    this.#baseHeaders = headerGroups(
-      this.#profile.headers as readonly (readonly [string, string])[],
-      this.#headers,
-    );
+    this.#baseHeaders =
+      options.headersMode === 'replace'
+        ? headerGroups(this.#headers)
+        : headerGroups(
+            this.#profile.headers as readonly (readonly [string, string])[],
+            this.#headers,
+          );
     this.#baseOverrides = headerOverrideNames(this.#headers);
     this.#baseTimers = {
       queueMs: 10000,
@@ -655,6 +800,13 @@ export class OmreqClient {
             maxAggregateBufferedResponseBytes:
               this.#options.maxAggregateBufferedResponseBytes ?? 134217728,
             connectMs: this.#options.connectMs ?? 10000,
+            idleConnectionTimeoutMs:
+              this.#options.idleConnectionTimeoutMs === undefined
+                ? 30000
+                : this.#options.idleConnectionTimeoutMs,
+            http2KeepAliveIntervalMs: this.#options.http2KeepAliveIntervalMs ?? null,
+            http2KeepAliveTimeoutMs: this.#options.http2KeepAliveTimeoutMs ?? null,
+            http2KeepAliveWhileIdle: this.#options.http2KeepAliveWhileIdle ?? false,
             ca: this.#options.ca ?? null,
             trustStore: this.#options.trustStore ?? 'bundled',
             http3: this.#options.http3 ?? true,
@@ -846,18 +998,29 @@ export class OmreqClient {
         );
       }
       this.#retained += retained;
+      if (
+        options.headersMode !== undefined &&
+        options.headersMode !== 'merge' &&
+        options.headersMode !== 'replace'
+      )
+        invalid('headersMode: expected merge or replace');
       const { headers, overrides: headerOverrides } = mergeOnto(
         this.#baseHeaders,
         options.headers,
         this.#baseOverrides,
+        options.headersMode ?? 'merge',
       );
       if (prepared.contentType) contentType(headers, headerOverrides, prepared);
       if (options.decompress !== undefined && typeof options.decompress !== 'boolean')
         invalid('decompress: expected a boolean');
-      // An explicit accept-encoding means the caller handles content codings.
+      // An explicit decompress setting (on the request or client) is always
+      // honoured, even when accept-encoding is passed to control wire order.
+      // When neither is set, explicit accept-encoding disables auto-decoding.
+      const explicitDecompress = options.decompress ?? this.#options.decompress;
       const decompress =
-        (options.decompress ?? this.#options.decompress ?? true) &&
-        !headerOverrides.includes('accept-encoding');
+        explicitDecompress !== undefined
+          ? explicitDecompress
+          : !headerOverrides.includes('accept-encoding');
       const timers =
         options.timeouts === undefined
           ? this.#baseTimers
@@ -1092,6 +1255,19 @@ export class OmreqClient {
   }
   options(url: string | URL, options?: Omit<RequestOptions, 'method'>) {
     return this.#verb('OPTIONS', url, options);
+  }
+  /**
+   * Closes all idle pooled TCP and HTTP/3 connections without affecting
+   * in-flight requests or closing the client.
+   */
+  async evictIdleConnections(): Promise<void> {
+    this.#assertOpen();
+    if (!this.#native) return;
+    try {
+      await this.#native.evictIdleConnections();
+    } catch (error) {
+      throw nativeError(error);
+    }
   }
   /** `await using client = createClient()` closes the client at scope exit. */
   [Symbol.asyncDispose](): Promise<void> {

@@ -9,7 +9,7 @@
 //! Records are indexed by cookie domain, so a request only visits the buckets for
 //! its host and that host's parent domains instead of scanning the whole jar.
 use crate::error::{Error, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::mem::size_of;
@@ -31,14 +31,14 @@ const MAX_LIFETIME_SECONDS: i64 = 400 * 24 * 60 * 60;
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 const MAX_SAFE_COUNTER: u64 = MAX_SAFE_INTEGER as u64;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) enum SameSite {
     Strict,
     Lax,
     None,
 }
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct CookieRecord {
     /// Empty for a nameless cookie (RFC 6265bis), which is sent as its value only.
     pub name: String,
@@ -200,6 +200,181 @@ impl CookieJar {
         self.count = 0;
         self.bytes = 0;
         self.next_expiry = None;
+    }
+    /// Export every non-expired cookie across all domains, ordered by creation
+    /// time so re-importing preserves RFC 6265bis tie-breaking order.
+    pub fn export_all(&mut self, now: i64) -> Vec<CookieRecord> {
+        self.expire(now);
+        let mut entries: Vec<(u64, CookieRecord)> = self
+            .records()
+            .map(|entry| (entry.created, entry.cookie.clone()))
+            .collect();
+        entries.sort_by_key(|(created, _)| *created);
+        entries.into_iter().map(|(_, cookie)| cookie).collect()
+    }
+    /// Atomically validate and import cookie records (for example from a prior
+    /// `export_all()` snapshot). Already-expired records are skipped (and remove
+    /// any matching stored record), matching `Set-Cookie` expiry semantics.
+    pub fn import_cookies(&mut self, records: Vec<CookieRecord>, now: i64) -> Result<()> {
+        if records.len() > self.limits.total {
+            return Err(invalid_cookie());
+        }
+        let mut validated = Vec::with_capacity(records.len());
+        let cap = now.saturating_add(MAX_LIFETIME_SECONDS);
+        for record in records {
+            validated.push(self.validate_import(record, cap)?);
+        }
+        self.expire(now);
+        for cookie in validated {
+            self.insert_validated(cookie, now);
+        }
+        Ok(())
+    }
+    fn validate_import(&self, record: CookieRecord, cap: i64) -> Result<CookieRecord> {
+        let has_ctl = |s: &str| {
+            s.bytes()
+                .any(|byte| byte < 0x20 && byte != b'\t' || byte == 0x7f)
+        };
+        if has_ctl(&record.name)
+            || has_ctl(&record.value)
+            || has_ctl(&record.domain)
+            || has_ctl(&record.path)
+        {
+            return Err(invalid_cookie());
+        }
+        if record.name.is_empty() && record.value.is_empty()
+            || record.name.len() + record.value.len() > self.limits.record_bytes
+            || record.name.is_empty()
+                && (starts_with_ignore_case(&record.value, "__Secure-")
+                    || starts_with_ignore_case(&record.value, "__Host-"))
+        {
+            return Err(invalid_cookie());
+        }
+        if record.domain.is_empty()
+            || record.domain.starts_with('.')
+            || record.domain.ends_with('.')
+            || record.domain.len() > MAX_DOMAIN_BYTES
+        {
+            return Err(invalid_cookie());
+        }
+        let domain = if let Ok(ip) = record.domain.parse::<std::net::IpAddr>() {
+            if !record.host_only {
+                return Err(invalid_cookie());
+            }
+            ip.to_string()
+        } else {
+            match Host::parse(&record.domain).map_err(|_| invalid_cookie())? {
+                Host::Domain(domain) => {
+                    if domain.starts_with('.')
+                        || domain.ends_with('.')
+                        || domain.len() > MAX_DOMAIN_BYTES
+                    {
+                        return Err(invalid_cookie());
+                    }
+                    if !record.host_only && psl::suffix_str(&domain) == Some(domain.as_str()) {
+                        return Err(invalid_cookie());
+                    }
+                    domain
+                }
+                Host::Ipv4(addr) => {
+                    if !record.host_only {
+                        return Err(invalid_cookie());
+                    }
+                    addr.to_string()
+                }
+                Host::Ipv6(addr) => {
+                    if !record.host_only {
+                        return Err(invalid_cookie());
+                    }
+                    addr.to_string()
+                }
+            }
+        };
+        if !record.path.starts_with('/') || record.path.len() > MAX_ATTRIBUTE_BYTES {
+            return Err(invalid_cookie());
+        }
+        let secure_prefix = starts_with_ignore_case(&record.name, "__Secure-");
+        let host_prefix = starts_with_ignore_case(&record.name, "__Host-");
+        if record.same_site == Some(SameSite::None) && !record.secure
+            || secure_prefix && !record.secure
+            || host_prefix && (!record.secure || !record.host_only || record.path != "/")
+        {
+            return Err(invalid_cookie());
+        }
+        let expires_at = match record.expires_at {
+            Some(expiry) if !(-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&expiry) => {
+                return Err(invalid_cookie());
+            }
+            Some(expiry) => Some(expiry.min(cap)),
+            None => None,
+        };
+        let bytes = size_of::<Stored>()
+            + record.name.len()
+            + record.value.len()
+            + domain.len()
+            + record.path.len();
+        if bytes > self.limits.total_bytes {
+            return Err(invalid_cookie());
+        }
+        Ok(CookieRecord {
+            name: record.name,
+            value: record.value,
+            domain,
+            path: record.path,
+            host_only: record.host_only,
+            secure: record.secure,
+            http_only: record.http_only,
+            same_site: record.same_site,
+            expires_at,
+        })
+    }
+    fn insert_validated(&mut self, cookie: CookieRecord, now: i64) {
+        let bytes = size_of::<Stored>()
+            + cookie.name.len()
+            + cookie.value.len()
+            + cookie.domain.len()
+            + cookie.path.len();
+        let tick = self.next_tick();
+        let existing = self.domains.get(&cookie.domain).and_then(|bucket| {
+            bucket.entries.iter().position(|entry| {
+                entry.cookie.name == cookie.name
+                    && entry.cookie.path == cookie.path
+                    && entry.cookie.host_only == cookie.host_only
+                    && (cookie.name.is_ascii() || !entry.latin1)
+            })
+        });
+        let created = existing
+            .map(|index| &self.domains[&cookie.domain].entries[index])
+            .filter(|entry| entry.cookie.value == cookie.value)
+            .map(|entry| entry.created);
+        if let Some(index) = existing {
+            let domain = cookie.domain.clone();
+            self.remove(&domain, index, false);
+        }
+        if cookie.expires_at.is_some_and(|expiry| expiry <= now) {
+            return;
+        }
+        let group = group_of(&cookie.domain).to_owned();
+        while self
+            .groups
+            .get(&group)
+            .is_some_and(|entry| entry.count >= self.limits.per_domain)
+        {
+            self.evict(Some(&group));
+        }
+        while self.count >= self.limits.total || self.bytes + bytes > self.limits.total_bytes {
+            self.evict(None);
+        }
+        self.push(
+            Stored {
+                cookie,
+                latin1: false,
+                created: created.unwrap_or(tick),
+                used: tick,
+                bytes,
+            },
+            group,
+        );
     }
     pub fn stats(&mut self, now: i64) -> CookieStats {
         self.expire(now);
@@ -1737,5 +1912,64 @@ mod tests {
         );
         assert_eq!(header(&mut jar, "https://sub.example.com/"), None);
         assert_invariants(&jar);
+    }
+
+    #[test]
+    fn export_and_import_roundtrip_preserves_attributes_order_and_invariants() {
+        let mut source = CookieJar::default();
+        set(
+            &mut source,
+            "first=1; Domain=example.com; Path=/; Secure; HttpOnly; SameSite=None; Max-Age=3600",
+            "https://app.example.com/",
+        );
+        set(
+            &mut source,
+            "__Host-sid=abc; Path=/; Secure; HttpOnly; SameSite=Strict",
+            "https://app.example.com/",
+        );
+        set(
+            &mut source,
+            "other=2; Path=/api",
+            "https://other.test/api/v1",
+        );
+        set(&mut source, "v6=3; Path=/", "http://[::1]/");
+        let exported = source.export_all(NOW);
+        assert_eq!(exported.len(), 4);
+        assert_eq!(exported[0].name, "first");
+        assert_eq!(exported[1].name, "__Host-sid");
+        assert_eq!(exported[2].name, "other");
+        assert_eq!(exported[3].name, "v6");
+        assert_eq!(exported[3].domain, "::1");
+
+        let mut target = CookieJar::default();
+        target.import_cookies(exported.clone(), NOW).unwrap();
+        assert_eq!(target.export_all(NOW), exported);
+        assert_eq!(
+            header(&mut target, "https://app.example.com/"),
+            Some("first=1; __Host-sid=abc".into())
+        );
+        assert_eq!(
+            header(&mut target, "https://other.test/api/x"),
+            Some("other=2".into())
+        );
+        assert_eq!(header(&mut target, "http://[::1]/"), Some("v6=3".into()));
+        assert_invariants(&target);
+
+        // Already-expired cookies in an imported snapshot are skipped cleanly.
+        let mut stale = exported[0].clone();
+        stale.name = "expired".into();
+        stale.expires_at = Some(NOW - 10);
+        target.import_cookies(vec![stale], NOW).unwrap();
+        assert_eq!(target.export_all(NOW).len(), 4);
+
+        // Invalid records fail atomically without modifying the jar.
+        let mut bad = exported[0].clone();
+        bad.name = "__Host-bad".into();
+        bad.host_only = false;
+        let mut good = exported[0].clone();
+        good.name = "should_not_commit".into();
+        assert!(target.import_cookies(vec![good, bad], NOW).is_err());
+        assert_eq!(target.export_all(NOW).len(), 4);
+        assert_invariants(&target);
     }
 }

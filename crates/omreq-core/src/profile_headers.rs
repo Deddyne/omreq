@@ -1,7 +1,7 @@
 use crate::error::{Error, Result};
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc};
-use wreq::header::{CONNECTION, HeaderMap, HeaderName, HeaderValue, OrigHeaderMap};
+use wreq::header::{CONNECTION, COOKIE, HeaderMap, HeaderName, HeaderValue, OrigHeaderMap};
 use wreq_proto::ext::OnPreserveHeaderCallback;
 /// Header names the transport owns, rejected in every layer (profile, client
 /// and request); mirrors `TRANSPORT_HEADERS` in `packages/omreq/src/headers.ts`.
@@ -89,14 +89,58 @@ impl HeaderPolicy {
                 h1.insert(name.clone());
             }
         }
+        // When the caller did not place `cookie` explicitly, reserve Chrome's
+        // wire slot for automatic jar cookies on HTTP/2 and HTTP/3: right before
+        // `priority`, or right after `accept-language` / `accept-encoding`.
+        // When no Cookie header is sent, OrigHeaderMap ignores the entry.
+        let h2 = with_auto_cookie_slot(order);
         Self {
-            h2: order,
+            h2,
             h1,
             keep_alive: http1.keep_alive,
             omit_priority: http1.omit_default_priority
                 && !overrides.iter().any(|s| s.eq_ignore_ascii_case("priority")),
         }
     }
+}
+fn with_auto_cookie_slot(order: OrigHeaderMap) -> OrigHeaderMap {
+    let names: Vec<HeaderName> = order.iter().map(|(name, _)| name.clone()).collect();
+    if names.contains(&COOKIE) {
+        return order;
+    }
+    let priority = HeaderName::from_static("priority");
+    let accept_language = HeaderName::from_static("accept-language");
+    let accept_encoding = HeaderName::from_static("accept-encoding");
+    let insert_at = names
+        .iter()
+        .position(|name| name == priority)
+        .or_else(|| {
+            names
+                .iter()
+                .position(|name| name == accept_language)
+                .map(|i| i + 1)
+        })
+        .or_else(|| {
+            names
+                .iter()
+                .position(|name| name == accept_encoding)
+                .map(|i| i + 1)
+        });
+    let Some(index) = insert_at else {
+        return order;
+    };
+    let len = names.len();
+    let mut updated = OrigHeaderMap::new();
+    for (i, name) in names.into_iter().enumerate() {
+        if i == index {
+            updated.insert(COOKIE);
+        }
+        updated.insert(name);
+    }
+    if index >= len {
+        updated.insert(COOKIE);
+    }
+    updated
 }
 impl HeaderPolicy {
     /// Orders headers as on HTTP/2, which HTTP/3 shares.
@@ -136,5 +180,55 @@ mod tests {
         assert!(!is_transport_header("te", " Trailers\t"));
         assert!(!is_transport_header("accept", "x"));
         assert!(!is_transport_header("cookie", "x"));
+    }
+
+    #[test]
+    fn automatic_cookie_sorts_between_accept_language_and_priority_on_h2_and_h3() {
+        let http1 = Arc::new(Http1Profile::new(&normalize_http1(&json!({})).unwrap()));
+        let mut order = OrigHeaderMap::new();
+        for name in [
+            "user-agent",
+            "accept",
+            "accept-encoding",
+            "accept-language",
+            "priority",
+        ] {
+            order.insert(HeaderName::from_static(name));
+        }
+        let policy = HeaderPolicy::new(order, &http1, &[]);
+        let mut headers = HeaderMap::new();
+        headers.insert("user-agent", HeaderValue::from_static("ua"));
+        headers.insert("accept", HeaderValue::from_static("*/*"));
+        headers.insert("accept-encoding", HeaderValue::from_static("gzip"));
+        headers.insert("accept-language", HeaderValue::from_static("en-US"));
+        headers.insert("priority", HeaderValue::from_static("u=0, i"));
+        headers.insert(COOKIE, HeaderValue::from_static("sid=1"));
+        policy.order_h2(&mut headers);
+        let keys: Vec<&str> = headers.keys().map(HeaderName::as_str).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "user-agent",
+                "accept",
+                "accept-encoding",
+                "accept-language",
+                "cookie",
+                "priority"
+            ]
+        );
+
+        // Explicit cookie position in the caller's order is preserved verbatim.
+        let mut explicit = OrigHeaderMap::new();
+        for name in ["cookie", "user-agent", "priority"] {
+            explicit.insert(HeaderName::from_static(name));
+        }
+        let policy = HeaderPolicy::new(explicit, &http1, &[]);
+        let mut headers = HeaderMap::new();
+        headers.insert("user-agent", HeaderValue::from_static("ua"));
+        headers.insert("priority", HeaderValue::from_static("u=0, i"));
+        headers.insert(COOKIE, HeaderValue::from_static("sid=1"));
+        policy.order_h2(&mut headers);
+        let keys: Vec<&str> = headers.keys().map(HeaderName::as_str).collect();
+        assert_eq!(keys, vec!["cookie", "user-agent", "priority"]);
     }
 }

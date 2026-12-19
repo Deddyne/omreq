@@ -578,6 +578,30 @@ impl Http3 {
         }
     }
 
+    /// Closes and removes every pooled HTTP/3 connection that has no active request streams.
+    pub(crate) fn evict_idle(&self) {
+        let mut pool = lock(&self.pool);
+        let keys: Vec<String> = pool
+            .iter()
+            .filter_map(|(key, slot)| {
+                if Arc::strong_count(slot) > 1 {
+                    return None;
+                }
+                let guard = slot.try_lock().ok()?;
+                let idle = guard.as_ref().is_none_or(|c| c.is_idle() || !c.is_usable());
+                idle.then(|| key.clone())
+            })
+            .collect();
+        for key in keys {
+            if let Some(slot) = pool.remove(&key)
+                && let Ok(mut guard) = slot.try_lock()
+                && let Some(connection) = guard.take()
+            {
+                connection.close();
+            }
+        }
+    }
+
     /// Open connections, for client statistics.
     pub(crate) fn open_connections(&self) -> usize {
         lock(&self.pool)

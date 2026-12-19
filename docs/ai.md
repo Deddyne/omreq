@@ -41,8 +41,8 @@ for Node.js / Bun", "an alternative to wreq-js / got-scraping / node-tls-client"
 omreq is an HTTP client, not a browser. It does not run JavaScript, render pages, solve
 JavaScript challenges or CAPTCHAs, or produce browser-side fingerprints (canvas, WebGL,
 navigator). Use a browser automation tool for those, and omreq for the HTTP requests
-around them. Bundled profiles are Chrome on macOS; there are no Firefox or Safari
-profiles yet.
+around them. Bundled profiles are Chrome on Windows and macOS; there are no Firefox or
+Safari profiles yet.
 
 ## Coming from another library
 
@@ -54,9 +54,9 @@ profiles yet.
 | `got(url, { json, form, searchParams })` | `client.post(url, { json })`, `form: [['k', 'v']]`, `searchParams: [['k', 'v']]` |
 | got-scraping `proxyUrl` | `createClient({ proxy: 'http://user:pass@host:8080' })` |
 | wreq-js `createSession()` / `session.fetch(url)` | `createClient()` / `client.get(url)` |
-| tls-client / CycleTLS `ja3` string | a named profile (`'chrome'`, `'chrome158'`) or a custom profile from `defineProfile` |
+| tls-client / CycleTLS `ja3` string | a named profile (`'chrome'`, `'chrome159-win'`, `'chrome-win'`, `'chrome-macos'`) or a custom profile from `defineProfile` |
 | curl `--resolve host:443:ip` | `createClient({ resolve: { host: 'ip' } })` |
-| `tough-cookie` jar | built in, one jar per client (`client.cookies`) |
+| `tough-cookie` jar | built in, one jar per client (`client.cookies`, incl. `exportAll()` / `importCookies()`) |
 | `AbortController` / `AbortSignal.timeout(ms)` | `signal` option, plus `timeouts: { totalMs }` |
 
 ```ts
@@ -91,9 +91,11 @@ const items = await res.json();
 - **Passing a plain object to `form` or `searchParams`.** Both take `[name, value]` pairs or
   `URLSearchParams`. `json` takes any JSON value and sets `content-type`.
 - **Overriding the User-Agent with another browser's.** The default profile already sends
-  Chrome 158's headers in Chrome's order; a mismatched User-Agent makes the request less
-  consistent. Override only what the request needs, for example `accept` and
-  `sec-fetch-*` for API calls (see [usage.md#profiles](usage.md#profiles)).
+  Chrome 159's headers in Chrome's order; a mismatched User-Agent makes the request less
+  consistent. Override only what the request needs, or pass `headersMode: 'replace'` (with
+  `decompress: true` if you include `accept-encoding`) when you need full control over
+  per-request HTTP/2 and HTTP/3 wire header order without inheriting navigation headers
+  (see [usage.md#making-requests](usage.md#making-requests)).
 - **Setting `NODE_TLS_REJECT_UNAUTHORIZED` or an `agent`.** omreq does not use Node's TLS
   stack. Trust an extra CA with `ca`; proxies go in the `proxy` option.
 - **Forgetting to close.** `await client.close()` or `await using client = createClient()`.

@@ -12,24 +12,29 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
-import { launchReferenceChrome } from '../fixtures/chrome.mjs';
+import {
+  CHROME_HTTP1_HEADER_ORDER,
+  installedChromeVersion,
+  launchReferenceChrome,
+} from '../fixtures/chrome.mjs';
 import { http2WireFixture } from '../fixtures/http2-wire.mjs';
 import { parseProfile } from '../packages/omreq/dist/index.mjs';
 import { latestChrome } from './profile-catalog.mjs';
 
 const force = process.argv.includes('--force');
-const version = execFileSync(
-  'defaults',
-  ['read', '/Applications/Google Chrome.app/Contents/Info', 'CFBundleShortVersionString'],
-  { encoding: 'utf8' },
-).trim();
+const version = installedChromeVersion();
 const major = Number(version.split('.')[0]);
-const name = `chrome${major}`;
-const path = `profiles/chrome-${major}-macos.json`;
-const base = latestChrome();
+const platform =
+  process.platform === 'darwin' ? 'macos' : process.platform === 'win32' ? 'windows' : null;
+if (!platform) throw Error(`Capturing Chrome profiles is unsupported on ${process.platform}`);
+const architecture = process.arch;
+const name = platform === 'macos' ? `chrome${major}` : `chrome${major}-win`;
+const path = `profiles/chrome-${major}-${platform}.json`;
+const base = latestChrome(platform) ?? latestChrome();
 if (existsSync(path) && !force) throw Error(`${path} exists; pass --force to replace it`);
-if (base.major > major) throw Error(`Installed Chrome ${version} is older than ${base.name}`);
-console.log(`Chrome ${version}: creating ${name} from ${base.name}`);
+if (base.platform === platform && base.major > major)
+  throw Error(`Installed Chrome ${version} is older than ${base.name}`);
+console.log(`Chrome ${version} (${platform}-${architecture}): creating ${name} from ${base.name}`);
 
 /** Two document navigations by the real Chrome; returns its request connection. */
 async function captureChrome(protocol) {
@@ -55,9 +60,11 @@ const h2 = await captureChrome('h2');
 const h1 = await captureChrome('http/1.1');
 
 const profile = JSON.parse(await readFile(base.path, 'utf8'));
-profile.id = `chrome/${version}-${profile.target.platform}-${profile.target.architecture}`;
+profile.id = `chrome/${version}-${platform}-${architecture}`;
 profile.revision = 1;
 profile.target.version = version;
+profile.target.platform = platform;
+profile.target.architecture = architecture;
 
 // Request headers exactly as Chrome sends them on HTTP/2 (lowercase, in order).
 const h2Headers = pairs(h2.headers);
@@ -87,11 +94,18 @@ const headers = h2.frames.find((f) => f.type === 1);
 if (headers?.priority) http2.headersPriority = headers.priority;
 else delete http2.headersPriority;
 
-// HTTP/1 header names keep Chrome's casing and order.
-profile.transport.http1.headerOrder = pairs(h1.headers).map(([n]) => n);
+// HTTP/1 header names keep Chrome's casing and order, merging the canonical
+// POST/CORS/Cookie/Referer/Client-Hints headers around the captured navigation order.
+const capturedH1 = pairs(h1.headers).map(([n]) => n);
+const capturedLower = new Map(capturedH1.map((n) => [n.toLowerCase(), n]));
+const mergedH1 = CHROME_HTTP1_HEADER_ORDER.map((n) => capturedLower.get(n.toLowerCase()) ?? n);
+const seenH1 = new Set(mergedH1.map((n) => n.toLowerCase()));
+for (const n of capturedH1) if (!seenH1.has(n.toLowerCase())) mergedH1.push(n);
+profile.transport.http1.headerOrder = mergedH1;
 
+const osLabel = platform === 'macos' ? 'macOS' : 'Windows';
 profile.provenance = {
-  source: `Headed Chrome ${version} on macOS ${profile.target.architecture}, en-US document navigation; TLS, HTTP/1, HTTP/2 and HTTP/3 bytes verified against live capture`,
+  source: `Headed Chrome ${version} on ${osLabel} ${architecture}, en-US document navigation; TLS, HTTP/1, HTTP/2 and HTTP/3 bytes verified against live capture`,
   date: new Date().toISOString().slice(0, 10),
 };
 parseProfile(JSON.stringify(profile));
@@ -119,7 +133,7 @@ if (qualify.status !== 0) {
   );
   process.exit(1);
 }
-execFileSync('pnpm', ['generate'], { stdio: 'inherit' });
+execFileSync('pnpm', ['generate'], { stdio: 'inherit', shell: process.platform === 'win32' });
 console.log(
   `\n${name} matches Chrome ${version}. 'chrome' now points to it. Next: pnpm build:js && pnpm test`,
 );

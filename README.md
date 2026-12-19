@@ -8,7 +8,7 @@ TLS (JA3/JA4), HTTP/2 (Akamai), HTTP/3 (QUIC) and header order identical to Chro
 Rust + BoringSSL in-process: up to **43% faster than wreq-js** and **up to 3× faster than `fetch`**.
 
 ![status](https://img.shields.io/badge/status-release-2ea44f)
-![chrome](https://img.shields.io/badge/Chrome-158-4285F4?logo=googlechrome&logoColor=white)
+![chrome](https://img.shields.io/badge/Chrome-159-4285F4?logo=googlechrome&logoColor=white)
 ![protocols](https://img.shields.io/badge/HTTP-1.1%20%7C%202%20%7C%203-8A2BE2)
 ![runtimes](https://img.shields.io/badge/runtimes-Node%2022%2B%20%7C%20Bun-blue)
 ![platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)
@@ -25,7 +25,7 @@ npm install omreq
 ```ts
 import { createClient } from 'omreq';
 
-await using client = createClient(); // Chrome 158 by default
+await using client = createClient(); // Chrome 159 by default
 
 const res = await client.get('https://example.com/api/items');
 console.log(res.status, res.httpVersion, await res.json()); // 200 '2' {…}
@@ -48,7 +48,7 @@ omreq is an HTTP client: it doesn't run JavaScript or solve CAPTCHAs.
 
 |  | **omreq** | wreq-js 3.2 | impers 0.1 |
 | --- | :---: | :---: | :---: |
-| Newest Chrome profile | ![158](https://img.shields.io/badge/158-2ea44f) | ![149](https://img.shields.io/badge/149-cf222e) | ![152](https://img.shields.io/badge/152-cf222e) |
+| Newest Chrome profile | ![159](https://img.shields.io/badge/159-2ea44f) | ![149](https://img.shields.io/badge/149-cf222e) | ![152](https://img.shields.io/badge/152-cf222e) |
 | HTTP/3 with Chrome's QUIC fingerprint, on by default like Chrome | ![yes](https://img.shields.io/badge/yes-2ea44f) | ![no HTTP/3](https://img.shields.io/badge/no%20HTTP%2F3-cf222e) | ![opt-in only](https://img.shields.io/badge/opt--in%20only-cf222e) |
 | Tested against a real Chrome capture | ![byte for byte](https://img.shields.io/badge/byte%20for%20byte-2ea44f) | ![hashes only](https://img.shields.io/badge/hashes%20only-cf222e) | ![hashes only](https://img.shields.io/badge/hashes%20only-cf222e) |
 | TLS HTTP/2 throughput, req/s | ![86.1k](https://img.shields.io/badge/86.1k-2ea44f) | ![60.4k](https://img.shields.io/badge/60.4k-cf222e) | ![not measured](https://img.shields.io/badge/not%20measured-lightgrey) |
@@ -64,13 +64,19 @@ exactly, on Node and Bun. JA3/JA4/Akamai hashes leave most of those bytes out.
 - **Chrome fingerprint out of the box**: TLS, HTTP/1.1, HTTP/2, HTTP/3 and headers, checked
   against a real Chrome
 - **HTTP/3 like Chrome**: discovered through Alt-Svc or DNS HTTPS records, with TCP fallback
-- **One-word profiles**: `'chrome'`, `'chrome158'` or your own in TS/JSON
+- **One-word profiles**: `'chrome'`, `'chrome-win'`, `'chrome-macos'`, `'chrome159-win'` or
+  your own in TS/JSON
+- **Exact header control**: merge onto profile defaults or send exact per-request wire order
+  with `headersMode: 'replace'`
 - **Fast**: one native call per request, small bodies arrive with the headers
 - **Proxies**: HTTP, HTTPS, SOCKS4/5, auth, `noProxy`, `'env'`
-- **Sessions**: connection pool, TLS resumption and cookie jar per client
+- **Sessions**: connection pool, idle eviction, TLS resumption and serializable cookie jar per
+  client
 - **Streaming**: uploads and downloads with backpressure
 - **Decoding**: gzip, deflate, br, zstd
 - **Bounded**: queues, connection caps and byte limits enforced in Rust
+- **Standalone & workers**: works in `bun build --compile` (including `--aot`, plus
+  `omreq/bun-plugin`) and `worker_threads`
 - **Developer experience**: TypeScript types, ESM + CJS, `AbortSignal`, typed errors,
   `json(schema)`
 
@@ -108,15 +114,18 @@ Runtimes: Node.js 22+ and Bun.
 ## Profiles
 
 ```ts
-createClient(); // newest Chrome
-createClient({ profile: 'chrome158' }); // exact version
+createClient(); // newest Chrome (Chrome 159 on Windows)
+createClient({ profile: 'chrome-win' }); // newest Windows Chrome ('chrome159-win')
+createClient({ profile: 'chrome-macos' }); // newest macOS Chrome ('chrome158')
+createClient({ profile: 'chrome159-win' }); // exact version and platform
 ```
 
 | Browser | Profiles | Platforms |
 | --- | --- | --- |
-| **Chrome** | `chrome158` `chrome157` | macOS |
+| **Chrome** | `chrome159-win` `chrome158` `chrome157` | Windows, macOS |
 
-`chrome` is an alias for the newest version in the list.
+`chrome` is an alias for the newest version in the list; `chrome-win` and `chrome-macos`
+track the newest profile for each platform.
 
 The HTTP version is negotiated like in a browser: ALPN offers `h2` and `http/1.1`, the server
 picks, and origins that advertise HTTP/3 (Alt-Svc or a DNS HTTPS record) are reached over QUIC

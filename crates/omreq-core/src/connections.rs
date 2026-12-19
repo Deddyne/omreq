@@ -93,6 +93,54 @@ impl Connections {
             }
         }
     }
+    /// Signals all established idle sockets (those on origins with no active
+    /// operations) to close, returning weak handles to them.
+    fn evict_all_idle(&self) -> Vec<Weak<Record>> {
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        let busy = self
+            .inner
+            .operations
+            .as_ref()
+            .map(|ops| ops.busy_origins())
+            .unwrap_or_default();
+        let records = lock(&self.inner.records)
+            .values()
+            .filter_map(Weak::upgrade)
+            .filter(|r| {
+                r.established.load(Ordering::SeqCst)
+                    && !r.closing.load(Ordering::SeqCst)
+                    && !busy.contains(&r.origin)
+            })
+            .collect::<Vec<_>>();
+        let mut evicted = Vec::with_capacity(records.len());
+        for record in records {
+            record.request_close();
+            evicted.push(Arc::downgrade(&record));
+        }
+        evicted
+    }
+    /// Evicts all currently idle sockets and waits up to `timeout` for them to
+    /// drop and release their file descriptors.
+    pub async fn evict_idle_and_wait(&self, timeout: Duration) {
+        let evicted = self.evict_all_idle();
+        if evicted.is_empty() {
+            return;
+        }
+        let wait = async {
+            loop {
+                let drained = self.inner.drained.notified();
+                tokio::pin!(drained);
+                drained.as_mut().enable();
+                if evicted.iter().all(|w| w.strong_count() == 0) {
+                    break;
+                }
+                drained.await;
+            }
+        };
+        let _ = tokio::time::timeout(timeout, wait).await;
+    }
     /// Resolves after a socket record is dropped.
     pub fn drained(&self) -> tokio::sync::futures::Notified<'_> {
         self.inner.drained.notified()
@@ -454,6 +502,24 @@ mod tests {
         drop(a);
         let c = c.await.unwrap();
         drop((b, c));
+        assert!(pool.is_empty());
+    }
+    #[tokio::test]
+    async fn evict_all_idle_closes_only_idle_origins_and_waits_for_release() {
+        let operations = Scheduler::new(8, 8, 8);
+        let pool = Connections::new(4, 4, 4, Some(operations.clone()));
+        let idle = pool.reserve(&origin("idle.test"), peer()).await.unwrap();
+        let busy = pool.reserve(&origin("busy.test"), peer()).await.unwrap();
+        idle.established();
+        busy.established();
+        let _op = operations.register(1, "https://busy.test".into()).unwrap();
+        let evicted = pool.evict_all_idle();
+        assert_eq!(evicted.len(), 1);
+        assert!(is_closing(&idle));
+        assert!(!is_closing(&busy));
+        drop(idle);
+        assert_eq!(evicted[0].strong_count(), 0);
+        drop(busy);
         assert!(pool.is_empty());
     }
 }

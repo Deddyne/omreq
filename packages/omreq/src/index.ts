@@ -13,7 +13,7 @@ export {
   type Timeouts,
 } from './client.js';
 export { type ErrorPhase, isOmreqError, OmreqError } from './errors.js';
-export { type HeaderInput, ResponseHeaders } from './headers.js';
+export { type HeaderInput, type HeadersMode, ResponseHeaders } from './headers.js';
 export { getRuntimeInfo, type ProfileCheck } from './native.js';
 export {
   checkProfile,

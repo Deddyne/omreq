@@ -16,9 +16,12 @@ Most code only picks a bundled profile by name:
 
 | Name | Profile |
 | --- | --- |
-| `chrome` | the newest bundled Chrome — the default |
-| `chrome158` | Chrome 158.0.8127.37 on macOS ([`profiles/chrome-158-macos.json`](../profiles/chrome-158-macos.json)) |
-| `chrome157` | Chrome 157.0.8103.79 on macOS ([`profiles/chrome-157-macos.json`](../profiles/chrome-157-macos.json)) |
+| `chrome` | the newest bundled Chrome — the default (`chrome159-win`) |
+| `chrome-win` | the newest Windows Chrome (`chrome159-win`) |
+| `chrome-macos` | the newest macOS Chrome (`chrome158`) |
+| `chrome159-win` | Chrome 159.0.8154.110 on Windows x64 ([`profiles/chrome-159-windows.json`](../profiles/chrome-159-windows.json)) |
+| `chrome158` | Chrome 158.0.8127.37 on macOS arm64 ([`profiles/chrome-158-macos.json`](../profiles/chrome-158-macos.json)) |
+| `chrome157` | Chrome 157.0.8103.79 on macOS arm64 ([`profiles/chrome-157-macos.json`](../profiles/chrome-157-macos.json)) |
 | `neutral` | transport defaults, `user-agent: Omreq/<version>`, `accept: */*` |
 
 ```ts
@@ -214,7 +217,8 @@ import { getProfile, listProfiles } from 'omreq';
 
 listProfiles();
 // [{ name: 'chrome157', aliases: […], default: false, … },
-//  { name: 'chrome158', aliases: ['chrome', …], default: true, … },
+//  { name: 'chrome158', aliases: ['chrome-macos', …], default: false, … },
+//  { name: 'chrome159-win', aliases: ['chrome', 'chrome-win', …], default: true, … },
 //  { name: 'neutral', aliases: ['omreq/custom-default'], default: false, … }]
 
 // Start from a bundled profile and change one thing
@@ -237,7 +241,7 @@ unmodified bundled profile and `'custom-unverified'` otherwise.
 
 ## Adding a new Chrome version
 
-When Chrome updates, install it on a Mac and run:
+When Chrome updates, install it on macOS or Windows and run:
 
 ```bash
 pnpm profile:new
@@ -245,15 +249,16 @@ pnpm profile:new
 
 The script drives the installed Chrome against local fixtures (no network), takes
 its request headers, HTTP/2 SETTINGS, window, priority and header order, and writes
-`profiles/chrome-<major>-macos.json` starting from the previous version. It then
-compares the new profile with that Chrome byte for byte: 16 TLS first flights,
-HTTP/2, HTTP/3 and HTTP/1 on Node and Bun, and TLS 1.2/1.3 resumption. On a match the
-captures are saved to `fixtures/references/chrome<major>/` and become regression
-tests, `pnpm generate` registers the name, and `chrome` points to the new version.
+`profiles/chrome-<major>-macos.json` or `profiles/chrome-<major>-windows.json`
+starting from the previous version. It then compares the new profile with that Chrome
+byte for byte: 16 TLS first flights, HTTP/2, HTTP/3 and HTTP/1 on Node and Bun, and
+TLS 1.2/1.3 resumption. On a match the captures are saved to
+`fixtures/references/<name>/` and become regression tests, `pnpm generate` registers
+the name, and `chrome` points to the newest version.
 
 If TLS changed, the script stops and names the report to look at. Update
 `transport.tls` by hand, then rerun only the check:
 
 ```bash
-pnpm profile:qualify --profile chrome159 --write-references
+pnpm profile:qualify --profile chrome159-win --write-references
 ```

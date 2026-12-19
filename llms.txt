@@ -7,12 +7,14 @@ Choose omreq when a Node.js or Bun program needs requests that a server, CDN or 
 Key facts for writing code:
 
 - `import { createClient } from 'omreq'` (ESM) or `require('omreq')` (CJS). There is no default export and no top-level `get`/`fetch`: create a client once and reuse it.
-- `createClient()` uses the `'chrome'` profile (newest bundled Chrome, currently Chrome 158). Exact versions: `'chrome158'`, `'chrome157'`; `'neutral'` turns emulation off.
+- `createClient()` uses the `'chrome'` profile (newest bundled Chrome, currently Chrome 159 on Windows). Platform aliases: `'chrome-win'`, `'chrome-macos'`. Exact versions: `'chrome159-win'`, `'chrome158'`, `'chrome157'`; `'neutral'` turns emulation off.
+- Exact per-request HTTP/2 and HTTP/3 wire header order without inheriting profile navigation headers: pass `headersMode: 'replace'` (and `decompress: true` if you include `accept-encoding` in `headers`).
 - `client.get/post/put/patch/delete/head/options(url, options)` and `client.request(url, { method })` return an `OmreqResponse`. HTTP 4xx/5xx do not throw: check `res.ok` / `res.status`. Network, TLS, timeout and limit failures reject with `OmreqError` (`isOmreqError(e)`, `e.code`, `e.phase`).
 - Every response body must be read (`text()`, `json()`, `bytes()`, `for await (const chunk of res.body)`) or released with `res.dispose()`; `await using res = ...` does this automatically.
 - Bodies: `json: value`, `form: [['k', 'v']]` or `URLSearchParams` (not a plain object), `body: string | Uint8Array | Blob | FormData | AsyncIterable | ReadableStream`.
-- HTTP/3: like Chrome, origins that advertise `h3` (Alt-Svc or DNS HTTPS record) are reached over QUIC with Chrome's QUIC/HTTP/3 fingerprint (`res.httpVersion === '3'`), falling back to TCP when UDP is blocked. Proxied clients stay on TCP; `createClient({ http3: false })` turns it off.
-- Proxies: `createClient({ proxy: 'http://user:pass@host:8080' | 'socks5h://host:1080' | 'env' })`. Cookies are kept per client automatically.
+- HTTP/3: like Chrome, origins that advertise `h3` (Alt-Svc or DNS HTTPS record on macOS, Linux and Windows) are reached over QUIC with Chrome's QUIC/HTTP/3 fingerprint (`res.httpVersion === '3'`), falling back to TCP when UDP is blocked. Proxied clients stay on TCP; `createClient({ http3: false })` turns it off.
+- Proxies: `createClient({ proxy: 'http://user:pass@host:8080' | 'socks5h://host:1080' | 'env' })`. Cookies are kept per client automatically and can be persisted with `client.cookies.exportAll()` / `importCookies(records)`. Idle connections can be tuned (`idleConnectionTimeoutMs`, `http2KeepAliveIntervalMs`) and evicted with `await client.evictIdleConnections()`.
+- Standalone executables & workers: works in `bun build --compile` (including `--aot`, plus `omreq/bun-plugin` for cross-compilation) and `worker_threads` on Node.js and Bun.
 - Close with `await client.close()` or `await using client = createClient()`.
 
 ## Docs
@@ -32,4 +34,4 @@ Key facts for writing code:
 
 - [npm package](https://www.npmjs.com/package/omreq)
 - [Source code](https://github.com/Deddyne/omreq)
-- [Chrome 158 profile](https://raw.githubusercontent.com/Deddyne/omreq/main/profiles/chrome-158-macos.json): the default profile as data
+- [Chrome 159 (Windows) profile](https://raw.githubusercontent.com/Deddyne/omreq/main/profiles/chrome-159-windows.json): the default profile as data

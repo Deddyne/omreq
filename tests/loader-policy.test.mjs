@@ -144,7 +144,7 @@ test('T21/T24: platform, architecture, Node branch and N-API guards precede nati
   }
 });
 
-test('T19/T21: real Node workers reject native loading and exit without active tasks', async () => {
+test('T19/T21: real Node workers enforce guards, allow native loading and exit without active tasks', async () => {
   const dir = isolated();
   try {
     for (const mode of ['esm', 'cjs']) {
@@ -167,10 +167,9 @@ test('T19/T21: real Node workers reject native loading and exit without active t
       );
       const [before, error, after] = output(result);
       assert.deepEqual(before, { before: false });
-      assert.equal(error.code, 'ERR_UNSUPPORTED_RUNTIME');
+      assert.equal(error.code, 'ERR_NATIVE_NOT_FOUND');
       assert.equal(error.phase, 'native-load');
-      assert.match(error.message, /Workers/);
-      assert.equal(error.resolutions, 0);
+      assert.equal(error.resolutions, 1);
       assert.deepEqual(after, { after: false, state: 0 });
     }
   } finally {

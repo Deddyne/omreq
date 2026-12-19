@@ -34,7 +34,7 @@ test('T22: TS/JSON, canonical effective digest and immutable snapshots', async (
   const object = defineProfile(input);
   const json = parseProfile(profileText);
   input.headers[0][1] = 'mutated';
-  assert.equal(object.headers[0][1], 'Omreq/0.2.2');
+  assert.equal(object.headers[0][1], 'Omreq/0.3.0');
   assert(Object.isFrozen(object.headers[0]));
   const a = await checkProfile(object);
   const b = await checkProfile(json);
@@ -151,14 +151,21 @@ test('T22: native boundary validates schema, duplicate keys and integral decimal
 test('named profiles: chrome is the default, neutral opts out of emulation', async () => {
   const s = await fixture();
   const chrome = createClient();
+  const chromeWin = createClient({ profile: 'chrome-win' });
+  const chromeMac = createClient({ profile: 'chrome-macos' });
   const neutral = createClient({ profile: 'neutral' });
   try {
     const sent = async (client) => (await (await client.get(`${s.url}/echo`)).json()).headers;
     const browser = await sent(chrome);
     const latest = JSON.parse(readProfileText(latestChrome()));
+    const expectedPlatform = Object.fromEntries(latest.headers)['sec-ch-ua-platform'];
     assert.match(browser['user-agent'], new RegExp(`Chrome/${latestChrome().major}\\.`));
-    assert.equal(browser['sec-ch-ua-platform'], '"macOS"');
+    assert.equal(browser['sec-ch-ua-platform'], expectedPlatform);
     assert.equal(browser['accept-encoding'], 'gzip, deflate, br, zstd');
+    assert.equal((await sent(chromeWin))['sec-ch-ua-platform'], '"Windows"');
+    assert.equal((await sent(chromeMac))['sec-ch-ua-platform'], '"macOS"');
+    assert.equal(chromeWin.getInfo().verification, 'bundled-verified');
+    assert.equal(chromeMac.getInfo().verification, 'bundled-verified');
     assert.match((await sent(neutral))['user-agent'], /^Omreq\//);
     assert.equal(chrome.getInfo().profileId, latest.id);
     assert.equal(chrome.getInfo().verification, 'bundled-verified');
@@ -170,16 +177,23 @@ test('named profiles: chrome is the default, neutral opts out of emulation', asy
         ['neutral', false],
       ],
     );
+    const latestMac = latestChrome('macos');
+    const latestWin = latestChrome('windows');
     for (const entry of chromeProfiles()) {
       const id = JSON.parse(readProfileText(entry)).id;
       const aliases = listed.find((p) => p.name === entry.name).aliases;
-      assert.deepEqual(aliases, entry.name === latestChrome().name ? ['chrome', id] : [id]);
+      const expectedAliases = [
+        ...(entry.name === latestChrome().name ? ['chrome'] : []),
+        ...(latestMac && entry.name === latestMac.name ? ['chrome-macos'] : []),
+        ...(latestWin && entry.name === latestWin.name ? ['chrome-win'] : []),
+        id,
+      ];
+      assert.deepEqual(aliases, expectedAliases);
       assert.equal(getProfile(id), getProfile(entry.name));
     }
     assert.throws(() => createClient({ profile: 'firefox' }), { code: 'ERR_PROFILE_UNKNOWN' });
   } finally {
-    await chrome.close();
-    await neutral.close();
+    await Promise.all([chrome.close(), chromeWin.close(), chromeMac.close(), neutral.close()]);
     await s.close();
   }
 });

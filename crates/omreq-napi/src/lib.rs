@@ -44,22 +44,25 @@ impl<T> Drop for Guarded<T> {
 /// `OMREQ_WORKER_THREADS` overrides the count.
 #[napi_derive::module_init]
 fn init() {
-    let workers = std::env::var("OMREQ_WORKER_THREADS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|n| (1..=64).contains(n))
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map_or(2, |n| n.get())
-                .clamp(1, DEFAULT_WORKERS)
-        });
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(workers)
-        .thread_name("omreq-worker")
-        .enable_all()
-        .build()
-        .expect("omreq tokio runtime");
-    napi::bindgen_prelude::create_custom_tokio_runtime(runtime);
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let workers = std::env::var("OMREQ_WORKER_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| (1..=64).contains(n))
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map_or(2, |n| n.get())
+                    .clamp(1, DEFAULT_WORKERS)
+            });
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .thread_name("omreq-worker")
+            .enable_all()
+            .build()
+            .expect("omreq tokio runtime");
+        napi::bindgen_prelude::create_custom_tokio_runtime(runtime);
+    });
 }
 const DEFAULT_WORKERS: usize = 2;
 fn err(e: omreq_core::error::Error) -> Error {
@@ -97,6 +100,10 @@ pub fn check_profile(text: String) -> Result<String> {
                 proxies: Vec::new(),
                 resolve: Default::default(),
                 http3: true,
+                idle_connection_timeout_ms: Some(30_000),
+                http2_keep_alive_interval_ms: None,
+                http2_keep_alive_timeout_ms: None,
+                http2_keep_alive_while_idle: false,
             },
         );
         if validation.is_err() {
@@ -327,6 +334,21 @@ impl NativeClient {
     #[napi(catch_unwind)]
     pub fn clear_cookies(&self) -> Result<()> {
         self.core.clear_cookies().map_err(err)
+    }
+    #[napi(catch_unwind)]
+    pub fn export_cookies(&self) -> Result<String> {
+        self.core
+            .export_cookies()
+            .map(|v| v.to_string())
+            .map_err(err)
+    }
+    #[napi(catch_unwind)]
+    pub fn import_cookies(&self, records: String) -> Result<()> {
+        self.core.import_cookies(&records).map_err(err)
+    }
+    #[napi]
+    pub async fn evict_idle_connections(&self) -> Result<()> {
+        self.core.evict_idle_connections().await.map_err(err)
     }
     #[napi(catch_unwind)]
     pub fn buffer_budget(&self) -> Result<NativeBufferBudget> {

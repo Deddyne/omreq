@@ -370,7 +370,22 @@ struct Shared {
     seen_decoder: AtomicBool,
     goaway: AtomicBool,
     goaway_id: AtomicU64,
+    active_streams: AtomicUsize,
     closed: CancellationToken,
+}
+
+/// Decrements `Shared::active_streams` when a request stream completes or drops.
+struct ActiveStream(Arc<Shared>);
+impl ActiveStream {
+    fn new(shared: &Arc<Shared>) -> Self {
+        shared.active_streams.fetch_add(1, Ordering::SeqCst);
+        Self(shared.clone())
+    }
+}
+impl Drop for ActiveStream {
+    fn drop(&mut self) {
+        self.0.active_streams.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Shared {
@@ -426,6 +441,7 @@ impl H3Connection {
             seen_decoder: AtomicBool::new(false),
             goaway: AtomicBool::new(false),
             goaway_id: AtomicU64::new(u64::MAX),
+            active_streams: AtomicUsize::new(0),
             closed: CancellationToken::new(),
         });
 
@@ -534,6 +550,11 @@ impl H3Connection {
             && self.shared.quic.close_reason().is_none()
     }
 
+    /// True when no request stream is currently in flight on this connection.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.shared.active_streams.load(Ordering::SeqCst) == 0
+    }
+
     pub(crate) fn close(&self) {
         self.shared.quic.close(code(H3_NO_ERROR), b"");
         self.shared.closed.cancel();
@@ -592,6 +613,7 @@ impl H3Connection {
         headers: Vec<(HeaderName, HeaderValue)>,
         body: wreq::Body,
     ) -> std::result::Result<http::Response<H3Body>, RequestError> {
+        let active = ActiveStream::new(&self.shared);
         let stream_id: u64 = send.id().into();
         // Until the request is handed to the upload task, dropping this future resets the
         // request side: a dropped `SendStream` would otherwise end a partial HEADERS frame.
@@ -785,6 +807,7 @@ impl H3Connection {
             received: 0,
             done: false,
             _upload: guard,
+            _active: active,
         };
         let mut response = http::Response::new(body);
         *response.status_mut() = status;
@@ -1198,6 +1221,7 @@ pub(crate) struct H3Body {
     received: u64,
     done: bool,
     _upload: tokio_util::sync::DropGuard,
+    _active: ActiveStream,
 }
 
 impl Body for H3Body {

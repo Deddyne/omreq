@@ -1,6 +1,6 @@
 {
   "name": "@omreq/darwin-arm64",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "macOS arm64 native module for omreq",
   "main": "omreq.node",
   "os": [

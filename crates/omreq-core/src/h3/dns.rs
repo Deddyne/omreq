@@ -1,6 +1,6 @@
 //! A minimal DNS client for HTTPS resource records (RFC 9460), which tell a browser that an
 //! origin speaks HTTP/3 before its first connection. It asks the system's configured name
-//! servers over UDP; platforms without `/etc/resolv.conf` rely on Alt-Svc alone.
+//! servers over UDP (`/etc/resolv.conf` on Unix, `GetAdaptersAddresses` on Windows).
 
 use std::{
     net::{IpAddr, SocketAddr},
@@ -34,7 +34,51 @@ enum ParseResult {
     Record(HttpsRecord),
 }
 
-/// Name servers from `/etc/resolv.conf`.
+/// Returns `true` for addresses that cannot or should not be queried as system DNS resolvers:
+/// unspecified addresses, link-local IPv6 addresses (which require a scope ID), and Windows's
+/// site-local IPv6 DNS placeholders (`fec0:0:0:ffff::1`..`3`).
+#[cfg(any(windows, test))]
+fn is_usable_dns_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => !v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            if v6.is_unspecified() || v6.is_unicast_link_local() {
+                return false;
+            }
+            let seg = v6.segments();
+            !(seg[0] == 0xfec0
+                && seg[1] == 0
+                && seg[2] == 0
+                && seg[3] == 0xffff
+                && seg[4] == 0
+                && seg[5] == 0
+                && seg[6] == 0
+                && (1..=3).contains(&seg[7]))
+        }
+    }
+}
+
+/// Deduplicates and caps candidate DNS server IPs to at most 3 usable port-53 endpoints.
+#[cfg(any(windows, test))]
+fn collect_name_servers(ips: impl IntoIterator<Item = IpAddr>) -> Vec<SocketAddr> {
+    let mut out = Vec::with_capacity(3);
+    for ip in ips {
+        if !is_usable_dns_ip(ip) {
+            continue;
+        }
+        let addr = SocketAddr::new(ip, 53);
+        if !out.contains(&addr) {
+            out.push(addr);
+            if out.len() == 3 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Name servers from `/etc/resolv.conf` on Unix.
+#[cfg(not(windows))]
 pub(crate) fn system_name_servers() -> Vec<SocketAddr> {
     let Ok(text) = std::fs::read_to_string("/etc/resolv.conf") else {
         return Vec::new();
@@ -42,6 +86,101 @@ pub(crate) fn system_name_servers() -> Vec<SocketAddr> {
     parse_resolv_conf(&text)
 }
 
+/// Name servers from active Windows network adapters via `GetAdaptersAddresses`.
+#[cfg(windows)]
+pub(crate) fn system_name_servers() -> Vec<SocketAddr> {
+    use std::mem::size_of;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::ptr;
+    use windows_sys::Win32::{
+        Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS},
+        NetworkManagement::{
+            IpHelper::{
+                GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_FRIENDLY_NAME, GAA_FLAG_SKIP_MULTICAST,
+                GAA_FLAG_SKIP_UNICAST, GetAdaptersAddresses, IF_TYPE_SOFTWARE_LOOPBACK,
+                IP_ADAPTER_ADDRESSES_LH,
+            },
+            Ndis::IfOperStatusUp,
+        },
+        Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6},
+    };
+
+    const MAX_BUF_BYTES: usize = 4 * 1024 * 1024;
+    let flags = GAA_FLAG_SKIP_UNICAST
+        | GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_FRIENDLY_NAME;
+
+    // Allocate as `Vec<u64>` so the buffer satisfies `IP_ADAPTER_ADDRESSES_LH` alignment.
+    let mut buf_len: u32 = 16 * 1024;
+    let mut buf: Vec<u64> = Vec::new();
+    let mut succeeded = false;
+    for _ in 0..4 {
+        let bytes = usize::try_from(buf_len).unwrap_or(0);
+        if bytes == 0 || bytes > MAX_BUF_BYTES {
+            return Vec::new();
+        }
+        buf.resize(bytes.div_ceil(size_of::<u64>()), 0);
+        // SAFETY: `buf` is aligned to 8 bytes and has capacity at least `buf_len` bytes.
+        let status = unsafe {
+            GetAdaptersAddresses(
+                AF_UNSPEC as u32,
+                flags,
+                ptr::null_mut(),
+                buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                &mut buf_len,
+            )
+        };
+        if status == ERROR_SUCCESS {
+            succeeded = true;
+            break;
+        }
+        if status != ERROR_BUFFER_OVERFLOW {
+            return Vec::new();
+        }
+    }
+    if !succeeded {
+        return Vec::new();
+    }
+
+    let mut ips = Vec::new();
+    let mut adapter = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    while !adapter.is_null() {
+        // SAFETY: `GetAdaptersAddresses` wrote a valid linked list inside `buf`.
+        let current = unsafe { &*adapter };
+        if current.OperStatus == IfOperStatusUp && current.IfType != IF_TYPE_SOFTWARE_LOOPBACK {
+            let mut dns = current.FirstDnsServerAddress;
+            while !dns.is_null() {
+                // SAFETY: `FirstDnsServerAddress` list entries live inside `buf`.
+                let entry = unsafe { &*dns };
+                let sa = entry.Address.lpSockaddr;
+                let sa_len = usize::try_from(entry.Address.iSockaddrLength).unwrap_or(0);
+                if !sa.is_null() && sa_len >= size_of::<u16>() {
+                    // SAFETY: `sa` points to a Windows `SOCKADDR` of length `sa_len`;
+                    // `read_unaligned` avoids any alignment assumptions on provider buffers.
+                    let family = unsafe { ptr::read_unaligned(sa.cast::<u16>()) };
+                    if family == AF_INET && sa_len >= size_of::<SOCKADDR_IN>() {
+                        let sin = unsafe { ptr::read_unaligned(sa.cast::<SOCKADDR_IN>()) };
+                        let octets = unsafe { sin.sin_addr.S_un.S_addr.to_ne_bytes() };
+                        ips.push(IpAddr::V4(Ipv4Addr::from(octets)));
+                    } else if family == AF_INET6 && sa_len >= size_of::<SOCKADDR_IN6>() {
+                        let sin6 = unsafe { ptr::read_unaligned(sa.cast::<SOCKADDR_IN6>()) };
+                        let scope = unsafe { sin6.Anonymous.sin6_scope_id };
+                        if scope == 0 {
+                            let octets = unsafe { sin6.sin6_addr.u.Byte };
+                            ips.push(IpAddr::V6(Ipv6Addr::from(octets)));
+                        }
+                    }
+                }
+                dns = entry.Next;
+            }
+        }
+        adapter = current.Next;
+    }
+    collect_name_servers(ips)
+}
+
+#[cfg(any(not(windows), test))]
 fn parse_resolv_conf(text: &str) -> Vec<SocketAddr> {
     text.lines()
         .filter_map(|line| {
@@ -445,5 +584,41 @@ nameserver 2606:4700:4700::1111
                 "[2606:4700:4700::1111]:53".parse().unwrap(),
             ]
         );
+    }
+
+    #[test]
+    fn filters_windows_placeholder_and_unusable_dns_ips() {
+        let ips: Vec<IpAddr> = vec![
+            "0.0.0.0".parse().unwrap(),
+            "::".parse().unwrap(),
+            "fe80::1".parse().unwrap(),
+            "fec0:0:0:ffff::1".parse().unwrap(),
+            "fec0:0:0:ffff::2".parse().unwrap(),
+            "fec0:0:0:ffff::3".parse().unwrap(),
+            "1.1.1.1".parse().unwrap(),
+            "1.1.1.1".parse().unwrap(),
+            "2606:4700:4700::1111".parse().unwrap(),
+            "8.8.8.8".parse().unwrap(),
+            "9.9.9.9".parse().unwrap(),
+        ];
+        assert_eq!(
+            collect_name_servers(ips),
+            vec![
+                "1.1.1.1:53".parse().unwrap(),
+                "[2606:4700:4700::1111]:53".parse().unwrap(),
+                "8.8.8.8:53".parse().unwrap(),
+            ]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_system_name_servers_returns_valid_endpoints() {
+        let servers = system_name_servers();
+        assert!(servers.len() <= 3);
+        for server in servers {
+            assert_eq!(server.port(), 53);
+            assert!(is_usable_dns_ip(server.ip()));
+        }
     }
 }

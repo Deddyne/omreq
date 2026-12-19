@@ -4,6 +4,7 @@ export type HeaderInput =
   | readonly (readonly [string, string])[]
   | Headers
   | ReadonlyMap<string, string | readonly string[] | null>;
+export type HeadersMode = 'merge' | 'replace';
 export type Pair = [string, string];
 const TOKEN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 export function headerName(name: unknown): string {
@@ -59,7 +60,7 @@ export function checkHeader(
 /** Applies the shared count/byte limits to a complete header list. */
 export function checkHeaderList(
   pairs: Iterable<readonly [string, string]>,
-  message = 'Request headers exceed the prototype limit',
+  message = 'Request headers exceed the limit',
 ): void {
   let count = 0;
   let bytes = 0;
@@ -115,12 +116,12 @@ function groups(layer: HeaderInput | undefined): Map<string, Pair[]> {
   return result;
 }
 export function snapshotHeaders(input: HeaderInput | undefined): HeaderInput {
-  const result: Record<string, readonly string[] | null> = Object.create(null);
+  const result = new Map<string, readonly string[] | null>();
   const normalized = groups(input);
   checkHeaderList([...normalized.values()].flat());
   for (const [name, values] of normalized)
-    result[name] = values.length ? Object.freeze(values.map(([, value]) => value)) : null;
-  return Object.freeze(result);
+    result.set(name, values.length ? Object.freeze(values.map(([, value]) => value)) : null);
+  return result;
 }
 export function headerOverrideNames(...layers: (HeaderInput | undefined)[]): string[] {
   return [...new Set(layers.flatMap((layer) => [...groups(layer).keys()]))];
@@ -136,15 +137,23 @@ export function headerGroups(
 }
 /**
  * Pairs of pre-validated (and size-checked) base groups with one more layer
- * applied on top. The layer is validated once; its names extend
- * `baseOverrides`, which is returned unchanged when there is no layer.
+ * applied on top (`mode: 'merge'`), or only the request layer in its exact
+ * wire order (`mode: 'replace'`).
  */
 export function mergeOnto(
   base: ReadonlyMap<string, readonly Pair[]>,
   layer: HeaderInput | undefined,
   baseOverrides: readonly string[],
+  mode: HeadersMode = 'merge',
 ): { headers: Pair[]; overrides: readonly string[] } {
   const pairs: Pair[] = [];
+  if (mode === 'replace') {
+    if (layer === undefined) return { headers: pairs, overrides: [] };
+    const extra = groups(layer);
+    for (const group of extra.values()) for (const pair of group) pairs.push(pair);
+    checkHeaderList(pairs);
+    return { headers: pairs, overrides: [...extra.keys()] };
+  }
   if (layer === undefined) {
     for (const group of base.values()) for (const pair of group) pairs.push(pair);
     return { headers: pairs, overrides: baseOverrides };

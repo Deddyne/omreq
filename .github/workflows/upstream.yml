@@ -192,17 +192,18 @@ jobs:
             import { execFileSync } from 'node:child_process';
             import { readFileSync } from 'node:fs';
             import { latestChrome } from './scripts/profile-catalog.mjs';
-            const wanted = JSON.parse(readFileSync(latestChrome().path, 'utf8')).target.version;
+            const entry = latestChrome('macos') ?? latestChrome();
+            const wanted = JSON.parse(readFileSync(entry.path, 'utf8')).target.version;
             let installed = 'none';
             try {
               installed = execFileSync('defaults', ['read', '/Applications/Google Chrome.app/Contents/Info', 'CFBundleShortVersionString'], { encoding: 'utf8' }).trim();
             } catch {}
-            console.log(installed === wanted ? 'match=true' : 'match=false\nnote=runner Chrome ' + installed + ', profile ' + wanted);
+            console.log(installed === wanted ? 'match=true\nprofile=' + entry.name : 'match=false\nnote=runner Chrome ' + installed + ', profile ' + wanted);
           " | tee -a "$GITHUB_OUTPUT"
       - id: qualify
         if: steps.chrome.outputs.match == 'true'
         continue-on-error: true
-        run: pnpm profile:qualify 2>&1 | tee "$LOGS/qualify.log"
+        run: pnpm profile:qualify --profile "${{ steps.chrome.outputs.profile }}" 2>&1 | tee "$LOGS/qualify.log"
       - if: always()
         env:
           TARGET: ${{ matrix.platform.target }}

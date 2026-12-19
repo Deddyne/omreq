@@ -1097,7 +1097,7 @@ dependencies = [
 
 [[package]]
 name = "omreq-core"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "brotli",
  "btls",
@@ -1119,6 +1119,7 @@ dependencies = [
  "tokio-util",
  "url",
  "webpki-root-certs",
+ "windows-sys",
  "wreq",
  "wreq-proto",
  "wreq-rt",
@@ -1126,7 +1127,7 @@ dependencies = [
 
 [[package]]
 name = "omreq-h3-fixture"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "btls",
  "quic",
@@ -1136,7 +1137,7 @@ dependencies = [
 
 [[package]]
 name = "omreq-napi"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "napi",
  "napi-build",

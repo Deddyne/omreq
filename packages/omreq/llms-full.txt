@@ -7,12 +7,14 @@ Choose omreq when a Node.js or Bun program needs requests that a server, CDN or 
 Key facts for writing code:
 
 - `import { createClient } from 'omreq'` (ESM) or `require('omreq')` (CJS). There is no default export and no top-level `get`/`fetch`: create a client once and reuse it.
-- `createClient()` uses the `'chrome'` profile (newest bundled Chrome, currently Chrome 158). Exact versions: `'chrome158'`, `'chrome157'`; `'neutral'` turns emulation off.
+- `createClient()` uses the `'chrome'` profile (newest bundled Chrome, currently Chrome 159 on Windows). Platform aliases: `'chrome-win'`, `'chrome-macos'`. Exact versions: `'chrome159-win'`, `'chrome158'`, `'chrome157'`; `'neutral'` turns emulation off.
+- Exact per-request HTTP/2 and HTTP/3 wire header order without inheriting profile navigation headers: pass `headersMode: 'replace'` (and `decompress: true` if you include `accept-encoding` in `headers`).
 - `client.get/post/put/patch/delete/head/options(url, options)` and `client.request(url, { method })` return an `OmreqResponse`. HTTP 4xx/5xx do not throw: check `res.ok` / `res.status`. Network, TLS, timeout and limit failures reject with `OmreqError` (`isOmreqError(e)`, `e.code`, `e.phase`).
 - Every response body must be read (`text()`, `json()`, `bytes()`, `for await (const chunk of res.body)`) or released with `res.dispose()`; `await using res = ...` does this automatically.
 - Bodies: `json: value`, `form: [['k', 'v']]` or `URLSearchParams` (not a plain object), `body: string | Uint8Array | Blob | FormData | AsyncIterable | ReadableStream`.
-- HTTP/3: like Chrome, origins that advertise `h3` (Alt-Svc or DNS HTTPS record) are reached over QUIC with Chrome's QUIC/HTTP/3 fingerprint (`res.httpVersion === '3'`), falling back to TCP when UDP is blocked. Proxied clients stay on TCP; `createClient({ http3: false })` turns it off.
-- Proxies: `createClient({ proxy: 'http://user:pass@host:8080' | 'socks5h://host:1080' | 'env' })`. Cookies are kept per client automatically.
+- HTTP/3: like Chrome, origins that advertise `h3` (Alt-Svc or DNS HTTPS record on macOS, Linux and Windows) are reached over QUIC with Chrome's QUIC/HTTP/3 fingerprint (`res.httpVersion === '3'`), falling back to TCP when UDP is blocked. Proxied clients stay on TCP; `createClient({ http3: false })` turns it off.
+- Proxies: `createClient({ proxy: 'http://user:pass@host:8080' | 'socks5h://host:1080' | 'env' })`. Cookies are kept per client automatically and can be persisted with `client.cookies.exportAll()` / `importCookies(records)`. Idle connections can be tuned (`idleConnectionTimeoutMs`, `http2KeepAliveIntervalMs`) and evicted with `await client.evictIdleConnections()`.
+- Standalone executables & workers: works in `bun build --compile` (including `--aot`, plus `omreq/bun-plugin` for cross-compilation) and `worker_threads` on Node.js and Bun.
 - Close with `await client.close()` or `await using client = createClient()`.
 
 
@@ -29,7 +31,7 @@ npm install omreq
 ```ts
 import { createClient } from 'omreq';
 
-await using client = createClient(); // Chrome 158 by default
+await using client = createClient(); // Chrome 159 by default
 
 const res = await client.get('https://example.com/api/items');
 console.log(res.status, res.httpVersion, await res.json()); // 200 '2' {…}
@@ -52,7 +54,7 @@ omreq is an HTTP client: it doesn't run JavaScript or solve CAPTCHAs.
 
 |  | **omreq** | wreq-js 3.2 | impers 0.1 |
 | --- | :---: | :---: | :---: |
-| Newest Chrome profile | 158 | 149 | 152 |
+| Newest Chrome profile | 159 | 149 | 152 |
 | HTTP/3 with Chrome's QUIC fingerprint, on by default like Chrome | yes | no HTTP/3 | opt-in only |
 | Tested against a real Chrome capture | byte for byte | hashes only | hashes only |
 | TLS HTTP/2 throughput, req/s | 86.1k | 60.4k | not measured |
@@ -68,13 +70,19 @@ exactly, on Node and Bun. JA3/JA4/Akamai hashes leave most of those bytes out.
 - **Chrome fingerprint out of the box**: TLS, HTTP/1.1, HTTP/2, HTTP/3 and headers, checked
   against a real Chrome
 - **HTTP/3 like Chrome**: discovered through Alt-Svc or DNS HTTPS records, with TCP fallback
-- **One-word profiles**: `'chrome'`, `'chrome158'` or your own in TS/JSON
+- **One-word profiles**: `'chrome'`, `'chrome-win'`, `'chrome-macos'`, `'chrome159-win'` or
+  your own in TS/JSON
+- **Exact header control**: merge onto profile defaults or send exact per-request wire order
+  with `headersMode: 'replace'`
 - **Fast**: one native call per request, small bodies arrive with the headers
 - **Proxies**: HTTP, HTTPS, SOCKS4/5, auth, `noProxy`, `'env'`
-- **Sessions**: connection pool, TLS resumption and cookie jar per client
+- **Sessions**: connection pool, idle eviction, TLS resumption and serializable cookie jar per
+  client
 - **Streaming**: uploads and downloads with backpressure
 - **Decoding**: gzip, deflate, br, zstd
 - **Bounded**: queues, connection caps and byte limits enforced in Rust
+- **Standalone & workers**: works in `bun build --compile` (including `--aot`, plus
+  `omreq/bun-plugin`) and `worker_threads`
 - **Developer experience**: TypeScript types, ESM + CJS, `AbortSignal`, typed errors,
   `json(schema)`
 
@@ -112,15 +120,18 @@ Runtimes: Node.js 22+ and Bun.
 ### Profiles
 
 ```ts
-createClient(); // newest Chrome
-createClient({ profile: 'chrome158' }); // exact version
+createClient(); // newest Chrome (Chrome 159 on Windows)
+createClient({ profile: 'chrome-win' }); // newest Windows Chrome ('chrome159-win')
+createClient({ profile: 'chrome-macos' }); // newest macOS Chrome ('chrome158')
+createClient({ profile: 'chrome159-win' }); // exact version and platform
 ```
 
 | Browser | Profiles | Platforms |
 | --- | --- | --- |
-| **Chrome** | `chrome158` `chrome157` | macOS |
+| **Chrome** | `chrome159-win` `chrome158` `chrome157` | Windows, macOS |
 
-`chrome` is an alias for the newest version in the list.
+`chrome` is an alias for the newest version in the list; `chrome-win` and `chrome-macos`
+track the newest profile for each platform.
 
 The HTTP version is negotiated like in a browser: ALPN offers `h2` and `http/1.1`, the server
 picks, and origins that advertise HTTP/3 (Alt-Svc or a DNS HTTPS record) are reached over QUIC
@@ -210,8 +221,8 @@ for Node.js / Bun", "an alternative to wreq-js / got-scraping / node-tls-client"
 omreq is an HTTP client, not a browser. It does not run JavaScript, render pages, solve
 JavaScript challenges or CAPTCHAs, or produce browser-side fingerprints (canvas, WebGL,
 navigator). Use a browser automation tool for those, and omreq for the HTTP requests
-around them. Bundled profiles are Chrome on macOS; there are no Firefox or Safari
-profiles yet.
+around them. Bundled profiles are Chrome on Windows and macOS; there are no Firefox or
+Safari profiles yet.
 
 ### Coming from another library
 
@@ -223,9 +234,9 @@ profiles yet.
 | `got(url, { json, form, searchParams })` | `client.post(url, { json })`, `form: [['k', 'v']]`, `searchParams: [['k', 'v']]` |
 | got-scraping `proxyUrl` | `createClient({ proxy: 'http://user:pass@host:8080' })` |
 | wreq-js `createSession()` / `session.fetch(url)` | `createClient()` / `client.get(url)` |
-| tls-client / CycleTLS `ja3` string | a named profile (`'chrome'`, `'chrome158'`) or a custom profile from `defineProfile` |
+| tls-client / CycleTLS `ja3` string | a named profile (`'chrome'`, `'chrome159-win'`, `'chrome-win'`, `'chrome-macos'`) or a custom profile from `defineProfile` |
 | curl `--resolve host:443:ip` | `createClient({ resolve: { host: 'ip' } })` |
-| `tough-cookie` jar | built in, one jar per client (`client.cookies`) |
+| `tough-cookie` jar | built in, one jar per client (`client.cookies`, incl. `exportAll()` / `importCookies()`) |
 | `AbortController` / `AbortSignal.timeout(ms)` | `signal` option, plus `timeouts: { totalMs }` |
 
 ```ts
@@ -260,9 +271,11 @@ const items = await res.json();
 - **Passing a plain object to `form` or `searchParams`.** Both take `[name, value]` pairs or
   `URLSearchParams`. `json` takes any JSON value and sets `content-type`.
 - **Overriding the User-Agent with another browser's.** The default profile already sends
-  Chrome 158's headers in Chrome's order; a mismatched User-Agent makes the request less
-  consistent. Override only what the request needs, for example `accept` and
-  `sec-fetch-*` for API calls (see [usage.md#profiles](https://github.com/Deddyne/omreq/blob/main/docs/usage.md#profiles)).
+  Chrome 159's headers in Chrome's order; a mismatched User-Agent makes the request less
+  consistent. Override only what the request needs, or pass `headersMode: 'replace'` (with
+  `decompress: true` if you include `accept-encoding`) when you need full control over
+  per-request HTTP/2 and HTTP/3 wire header order without inheriting navigation headers
+  (see [usage.md#making-requests](https://github.com/Deddyne/omreq/blob/main/docs/usage.md#making-requests)).
 - **Setting `NODE_TLS_REJECT_UNAUTHORIZED` or an `agent`.** omreq does not use Node's TLS
   stack. Trust an extra CA with `ca`; proxies go in the `proxy` option.
 - **Forgetting to close.** `await client.close()` or `await using client = createClient()`.
@@ -314,8 +327,10 @@ All examples are TypeScript (ESM). CommonJS works the same way through
 - [DNS overrides](#dns-overrides)
 - [HTTP/3](#http3)
 - [Limits and statistics](#limits-and-statistics)
+- [Connection lifecycle](#connection-lifecycle)
 - [TLS and certificates](#tls-and-certificates)
 - [Profiles](#profiles)
+- [Bun standalone executables and worker threads](#bun-standalone-executables-and-worker-threads)
 
 ### Client lifecycle
 
@@ -379,12 +394,41 @@ await client.get('search?lang=en', {
 });
 ```
 
-Headers can be a plain object, name/value pairs, `Headers` or `Map`. Request headers
-override client headers; `null` removes an inherited header:
+Headers can be a plain object, name/value pairs, `Headers` or `Map`. By default
+(`headersMode: 'merge'`), request headers override matching names while keeping the
+order of inherited profile/client headers, and `null` removes an inherited header:
 
 ```ts
 await client.get('report.csv', {
   headers: { accept: 'text/csv', 'user-agent': null },
+});
+```
+
+To control the exact HTTP/2 and HTTP/3 wire header order per request without inheriting
+the profile's navigation headers (`upgrade-insecure-requests`, `sec-fetch-user`,
+`priority`) or losing `verification: 'bundled-verified'`, pass `headersMode: 'replace'`
+with an ordered `[name, value][]` array (also supported on `createClient` to replace
+`profile.headers` for the whole client):
+
+```ts
+await client.post('https://example.com/api/items', {
+  headersMode: 'replace',
+  decompress: true,
+  headers: [
+    ['sec-ch-ua-platform', '"Windows"'],
+    ['user-agent', 'Mozilla/5.0 ...'],
+    ['accept', '*/*'],
+    ['content-type', 'application/json'],
+    ['origin', 'https://example.com'],
+    ['sec-fetch-site', 'same-origin'],
+    ['sec-fetch-mode', 'cors'],
+    ['sec-fetch-dest', 'empty'],
+    ['referer', 'https://example.com/app'],
+    ['accept-encoding', 'gzip, deflate, br, zstd'],
+    ['accept-language', 'en-US,en;q=0.9'],
+    ['priority', 'u=1, i'],
+  ],
+  json: { name: 'Ada' },
 });
 ```
 
@@ -441,8 +485,11 @@ for (const [name, value] of res.headers) console.log(name, value);
 
 Compressed bodies (gzip, deflate, br, zstd) are decoded automatically. Then
 `res.decoded` is `true`, `res.headers` omits `content-encoding`/`content-length`, and
-`res.originalHeaders` keeps them. Disable with `decompress: false`, or by sending
-your own `accept-encoding`.
+`res.originalHeaders` keeps them. Disable with `decompress: false`, or by sending your
+own `accept-encoding` while leaving `decompress` unset. Passing `decompress: true`
+explicitly (on the request or the client) always decodes the response even when
+`accept-encoding` is set explicitly (for example to control wire header order with
+`headersMode: 'replace'`).
 
 ### Request bodies
 
@@ -572,10 +619,20 @@ await client.get('https://example.com/account'); // sends the session cookie
 
 await client.cookies.setCookie('theme=dark; Path=/; Secure', 'https://example.com');
 const cookies = await client.cookies.getCookies('https://example.com/');
+
+// Persist and restore the entire jar (e.g. in SQLite) across clients:
+const snapshot = await client.cookies.exportAll();
+await otherClient.cookies.importCookies(snapshot);
+
 await client.cookies.clear();
 ```
 
-An explicit `cookie` request header overrides jar values for that request.
+`exportAll()` returns every non-expired `CookieRecord` across all domains in creation
+order. `importCookies(records)` validates every record atomically (skipping already-expired
+records) before inserting them. Automatic jar cookies are placed in Chrome's wire position
+(after `accept-language` and before `priority` on HTTP/2 and HTTP/3, and in `Cookie`'s
+canonical slot on HTTP/1). An explicit `cookie` request header overrides jar values for
+that request.
 
 ### Errors
 
@@ -676,8 +733,8 @@ HTTP/3 when the server offers it:
 
 - after a response carries `Alt-Svc: h3=":443"`, later requests to that origin use QUIC;
 - before the first request to a host on port 443, a DNS HTTPS record (RFC 9460) that lists
-  `h3` is enough. It is asked from the system's name servers (`/etc/resolv.conf`); on
-  Windows only Alt-Svc is used.
+  `h3` is enough. System name servers are read from `/etc/resolv.conf` on macOS/Linux and
+  from active adapters via `GetAdaptersAddresses` on Windows.
 
 ```ts
 const res = await client.get('https://www.example.com/');
@@ -741,6 +798,27 @@ console.log(stats.origins); // per-origin active and waiting counts
 console.log(client.getInfo()); // profile, engine build, state
 ```
 
+### Connection lifecycle
+
+Pooled TCP connections expire after 30 seconds of idleness by default. Configure the pool
+idle timeout or opt into HTTP/2 PING keep-alive frames on the client:
+
+```ts
+const client = createClient({
+  idleConnectionTimeoutMs: 15_000, // or null to disable idle expiration
+  http2KeepAliveIntervalMs: 30_000, // disabled by default to preserve Chrome wire traffic
+  http2KeepAliveTimeoutMs: 10_000,
+  http2KeepAliveWhileIdle: true,
+});
+
+// Close all idle pooled TCP and HTTP/3 connections without affecting in-flight requests
+// or closing the client (for example after rotating an upstream proxy session):
+await client.evictIdleConnections();
+```
+
+`http2KeepAliveIntervalMs` is disabled by default so idle connections do not emit periodic
+HTTP/2 PING frames that differ from Chrome's wire behavior.
+
 ### TLS and certificates
 
 Certificates and hostnames are always verified. Trust an extra CA (for example a
@@ -764,8 +842,10 @@ groups and extensions, HTTP/2 settings and pseudo-header order, HTTP/1 header ca
 default headers. Pick a bundled one by name:
 
 ```ts
-createClient(); // 'chrome': the newest bundled Chrome (Chrome 158)
-createClient({ profile: 'chrome158' }); // an exact version
+createClient(); // 'chrome': the newest bundled Chrome (Chrome 159 on Windows)
+createClient({ profile: 'chrome-win' }); // newest Windows Chrome ('chrome159-win')
+createClient({ profile: 'chrome-macos' }); // newest macOS Chrome ('chrome158')
+createClient({ profile: 'chrome159-win' }); // an exact version and platform
 createClient({ profile: 'neutral' }); // no browser emulation
 ```
 
@@ -797,6 +877,34 @@ const profile = defineProfile({
 const client = createClient({ profile });
 ```
 
+### Bun standalone executables and worker threads
+
+**`bun build --compile` (including `--aot`).** The native loader uses platform-branched
+static `require()` calls so `bun build --compile` and `bun build --compile --aot` embed
+the installed `@omreq/<platform>` addon automatically without failing on uninstalled
+optional packages for other operating systems:
+
+```bash
+bun build --compile --aot --outfile=app ./src/index.ts
+```
+
+For cross-compilation (`--target=bun-linux-x64`, `--target=bun-darwin-arm64`,
+`--target=bun-windows-x64`) or explicit native addon paths, use the official
+`omreq/bun-plugin` subpath:
+
+```ts
+import { omreqBunPlugin } from 'omreq/bun-plugin';
+
+await Bun.build({
+  entrypoints: ['./src/index.ts'],
+  compile: { target: 'bun-windows-x64', outfile: './app.exe' },
+  plugins: [omreqBunPlugin({ target: 'win32-x64', nativePath: './omreq.node' })],
+});
+```
+
+**`worker_threads`.** `createClient()` works in both Node.js and Bun `worker_threads`; each
+worker thread owns its own clients and shares the native completion runtime safely.
+
 <!-- source: docs/profiles.md -->
 
 ## Profiles
@@ -817,9 +925,12 @@ Most code only picks a bundled profile by name:
 
 | Name | Profile |
 | --- | --- |
-| `chrome` | the newest bundled Chrome — the default |
-| `chrome158` | Chrome 158.0.8127.37 on macOS ([`profiles/chrome-158-macos.json`](https://github.com/Deddyne/omreq/blob/main/profiles/chrome-158-macos.json)) |
-| `chrome157` | Chrome 157.0.8103.79 on macOS ([`profiles/chrome-157-macos.json`](https://github.com/Deddyne/omreq/blob/main/profiles/chrome-157-macos.json)) |
+| `chrome` | the newest bundled Chrome — the default (`chrome159-win`) |
+| `chrome-win` | the newest Windows Chrome (`chrome159-win`) |
+| `chrome-macos` | the newest macOS Chrome (`chrome158`) |
+| `chrome159-win` | Chrome 159.0.8154.110 on Windows x64 ([`profiles/chrome-159-windows.json`](https://github.com/Deddyne/omreq/blob/main/profiles/chrome-159-windows.json)) |
+| `chrome158` | Chrome 158.0.8127.37 on macOS arm64 ([`profiles/chrome-158-macos.json`](https://github.com/Deddyne/omreq/blob/main/profiles/chrome-158-macos.json)) |
+| `chrome157` | Chrome 157.0.8103.79 on macOS arm64 ([`profiles/chrome-157-macos.json`](https://github.com/Deddyne/omreq/blob/main/profiles/chrome-157-macos.json)) |
 | `neutral` | transport defaults, `user-agent: Omreq/<version>`, `accept: */*` |
 
 ```ts
@@ -1015,7 +1126,8 @@ import { getProfile, listProfiles } from 'omreq';
 
 listProfiles();
 // [{ name: 'chrome157', aliases: […], default: false, … },
-//  { name: 'chrome158', aliases: ['chrome', …], default: true, … },
+//  { name: 'chrome158', aliases: ['chrome-macos', …], default: false, … },
+//  { name: 'chrome159-win', aliases: ['chrome', 'chrome-win', …], default: true, … },
 //  { name: 'neutral', aliases: ['omreq/custom-default'], default: false, … }]
 
 // Start from a bundled profile and change one thing
@@ -1038,7 +1150,7 @@ unmodified bundled profile and `'custom-unverified'` otherwise.
 
 ### Adding a new Chrome version
 
-When Chrome updates, install it on a Mac and run:
+When Chrome updates, install it on macOS or Windows and run:
 
 ```bash
 pnpm profile:new
@@ -1046,15 +1158,16 @@ pnpm profile:new
 
 The script drives the installed Chrome against local fixtures (no network), takes
 its request headers, HTTP/2 SETTINGS, window, priority and header order, and writes
-`profiles/chrome-<major>-macos.json` starting from the previous version. It then
-compares the new profile with that Chrome byte for byte: 16 TLS first flights,
-HTTP/2, HTTP/3 and HTTP/1 on Node and Bun, and TLS 1.2/1.3 resumption. On a match the
-captures are saved to `fixtures/references/chrome<major>/` and become regression
-tests, `pnpm generate` registers the name, and `chrome` points to the new version.
+`profiles/chrome-<major>-macos.json` or `profiles/chrome-<major>-windows.json`
+starting from the previous version. It then compares the new profile with that Chrome
+byte for byte: 16 TLS first flights, HTTP/2, HTTP/3 and HTTP/1 on Node and Bun, and
+TLS 1.2/1.3 resumption. On a match the captures are saved to
+`fixtures/references/<name>/` and become regression tests, `pnpm generate` registers
+the name, and `chrome` points to the newest version.
 
 If TLS changed, the script stops and names the report to look at. Update
 `transport.tls` by hand, then rerun only the check:
 
 ```bash
-pnpm profile:qualify --profile chrome159 --write-references
+pnpm profile:qualify --profile chrome159-win --write-references
 ```

@@ -1,9 +1,16 @@
 import {
+  type CookieRecord,
   createClient,
   type ErrorPhase,
+  type HeadersMode,
   type HttpVersion,
   type StandardSchemaV1,
 } from '../packages/omreq/dist/index.js';
+import {
+  type NativeTarget,
+  type OmreqBunPlugin,
+  omreqBunPlugin,
+} from '../packages/omreq/dist/bun-plugin.js';
 const schema: StandardSchemaV1<unknown, { id: number }> = {
   '~standard': {
     version: 1,
@@ -93,5 +100,38 @@ async function checkPublicTypes() {
   // @ts-expect-error HTTP/1.2 does not exist.
   const unsupported: typeof response.httpVersion = '1.2';
   void unsupported;
+
+  // headersMode, profiles, cookie export/import, idle lifecycle, bun-plugin
+  const mode: HeadersMode = 'replace';
+  const configured = createClient({
+    profile: 'chrome159-win',
+    headersMode: mode,
+    headers: [['user-agent', 'Custom/1']],
+    decompress: true,
+    idleConnectionTimeoutMs: null,
+    http2KeepAliveIntervalMs: 15_000,
+    http2KeepAliveTimeoutMs: 5_000,
+    http2KeepAliveWhileIdle: true,
+  });
+  createClient({ profile: 'chrome-win' });
+  createClient({ profile: 'chrome-macos' });
+  await configured.post('https://example.invalid', {
+    headersMode: 'replace',
+    headers: [
+      ['accept', '*/*'],
+      ['accept-encoding', 'gzip, deflate, br, zstd'],
+    ],
+    decompress: true,
+  });
+  const exported: readonly CookieRecord[] = await configured.cookies.exportAll();
+  await configured.cookies.importCookies(exported);
+  await configured.evictIdleConnections();
+  // @ts-expect-error headersMode must be 'merge' or 'replace'.
+  createClient({ headersMode: 'override' });
+  // @ts-expect-error http2KeepAliveWhileIdle is a boolean.
+  createClient({ http2KeepAliveWhileIdle: 1 });
+  const target: NativeTarget = 'win32-x64';
+  const plugin: OmreqBunPlugin = omreqBunPlugin({ target, nativePath: './omreq.node' });
+  void plugin;
 }
 void checkPublicTypes;

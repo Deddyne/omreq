@@ -1,0 +1,316 @@
+{
+  "recordedAt": "2026-12-19T18:10:13.472Z",
+  "runtime": "node",
+  "exactPrefixMatch": true,
+  "comparedBytes": 590,
+  "scope": "Client preface through two HEADERS frames, including HPACK, SETTINGS, WINDOW_UPDATE, priorities and ACK; connection teardown is a separate lifecycle policy",
+  "scenario": "Two sequential document navigations to the same controlled HTTPS HTTP/2 origin; Chrome trusts only the ephemeral test certificate SPKI",
+  "connections": [
+    {
+      "index": 0,
+      "label": "chrome",
+      "alpn": "h2",
+      "tlsVersion": "TLSv1.3",
+      "cipher": "TLS_AES_256_GCM_SHA384",
+      "sessionReused": false,
+      "frames": [
+        {
+          "type": 4,
+          "flags": 0,
+          "stream": 0,
+          "length": 24,
+          "settings": [
+            {
+              "id": 1,
+              "value": 65536
+            },
+            {
+              "id": 2,
+              "value": 0
+            },
+            {
+              "id": 4,
+              "value": 6291456
+            },
+            {
+              "id": 6,
+              "value": 262144
+            }
+          ]
+        },
+        {
+          "type": 8,
+          "flags": 0,
+          "stream": 0,
+          "length": 4,
+          "increment": 15663105
+        },
+        {
+          "type": 1,
+          "flags": 37,
+          "stream": 1,
+          "length": 468,
+          "priority": {
+            "exclusive": true,
+            "dependency": 0,
+            "weight": 256
+          }
+        },
+        {
+          "type": 4,
+          "flags": 1,
+          "stream": 0,
+          "length": 0,
+          "settings": []
+        },
+        {
+          "type": 1,
+          "flags": 37,
+          "stream": 3,
+          "length": 34,
+          "priority": {
+            "exclusive": true,
+            "dependency": 0,
+            "weight": 256
+          }
+        }
+      ],
+      "backendPort": 61788,
+      "rawHex": "505249202a20485454502f322e300d0a0d0a534d0d0a0d0a00001804000000000000010001000000020000000000040060000000060004000000000408000000000000ef00010001d401250000000180000000ff82418ba0e41d139d09b8d89e69af87048562bb0f197f40874148b1275ad1ffb8fe711cf350552f4f61e92ff3f7de0fe42dbffcfd29fce93a5887fbbb60ea93f9fbef07f2f7f3f4a7f37a7b0f49ada7f9fbef07f216dffe7f408b4148b1275ad1ad49e33505023f30408d4148b1275ad1ad5d034ca7b29f88fe791aa90fe11fcf4092b6b9ac1c8558d520a4b6c2ad617b5a54251f01317ad5d07f66a281b0dae053fae46aa43f8429a77a8102e0fb5391aa71afb53cb8d7f6a435d74179163cc64b0db2eaecb8a7f59b1efd19fe94a0dd4aa62293a9ffb52f4f61e92b016df5c0b817029b8728ec330db2eaecb953ec497ca589d34d1f43aeba0c41a4c7a98f33a69a3fdf9a68fa1d75d0620d263d4c79a68fbed00177fe8d48e62b1d3cd1f46a4731581f734bf46a473158f058ebfa352398ac0ebaa6faf963e7efb4005defa1d75d0620d263d4c20d35459162f924e3aa62fdf782367efb4005dd408a4148b4a549275906497f83a8f517408a4148b4a549275a93c85f86a87dcd30d25f408a4148b4a549275ad416cf023f31408a4148b4a549275a42a13f8690e4b692d49f50929bd9abfa5242cb40d25fa523b3e94f684c9f518b2d4b70ddf45abefb4005df4086aec31ec327d785b6007d286f00000004010000000000002201250000000380000000ff82cb87048b62bb0f197fcb0b6a0b007fcac9c8c7c6c5c4c3c2c1c0bfbe"
+    },
+    {
+      "index": 1,
+      "label": "omreq",
+      "alpn": "h2",
+      "tlsVersion": "TLSv1.3",
+      "cipher": "TLS_AES_256_GCM_SHA384",
+      "sessionReused": false,
+      "frames": [
+        {
+          "type": 4,
+          "flags": 0,
+          "stream": 0,
+          "length": 24,
+          "settings": [
+            {
+              "id": 1,
+              "value": 65536
+            },
+            {
+              "id": 2,
+              "value": 0
+            },
+            {
+              "id": 4,
+              "value": 6291456
+            },
+            {
+              "id": 6,
+              "value": 262144
+            }
+          ]
+        },
+        {
+          "type": 8,
+          "flags": 0,
+          "stream": 0,
+          "length": 4,
+          "increment": 15663105
+        },
+        {
+          "type": 1,
+          "flags": 37,
+          "stream": 1,
+          "length": 468,
+          "priority": {
+            "exclusive": true,
+            "dependency": 0,
+            "weight": 256
+          }
+        },
+        {
+          "type": 4,
+          "flags": 1,
+          "stream": 0,
+          "length": 0,
+          "settings": []
+        },
+        {
+          "type": 1,
+          "flags": 37,
+          "stream": 3,
+          "length": 34,
+          "priority": {
+            "exclusive": true,
+            "dependency": 0,
+            "weight": 256
+          }
+        }
+      ],
+      "backendPort": 59425,
+      "rawHex": "505249202a20485454502f322e300d0a0d0a534d0d0a0d0a00001804000000000000010001000000020000000000040060000000060004000000000408000000000000ef00010001d401250000000180000000ff82418ba0e41d139d09b8d89e69af87048562bb0f197f40874148b1275ad1ffb8fe711cf350552f4f61e92ff3f7de0fe42dbffcfd29fce93a5887fbbb60ea93f9fbef07f2f7f3f4a7f37a7b0f49ada7f9fbef07f216dffe7f408b4148b1275ad1ad49e33505023f30408d4148b1275ad1ad5d034ca7b29f88fe791aa90fe11fcf4092b6b9ac1c8558d520a4b6c2ad617b5a54251f01317ad5d07f66a281b0dae053fae46aa43f8429a77a8102e0fb5391aa71afb53cb8d7f6a435d74179163cc64b0db2eaecb8a7f59b1efd19fe94a0dd4aa62293a9ffb52f4f61e92b016df5c0b817029b8728ec330db2eaecb953ec497ca589d34d1f43aeba0c41a4c7a98f33a69a3fdf9a68fa1d75d0620d263d4c79a68fbed00177fe8d48e62b1d3cd1f46a4731581f734bf46a473158f058ebfa352398ac0ebaa6faf963e7efb4005defa1d75d0620d263d4c20d35459162f924e3aa62fdf782367efb4005dd408a4148b4a549275906497f83a8f517408a4148b4a549275a93c85f86a87dcd30d25f408a4148b4a549275ad416cf023f31408a4148b4a549275a42a13f8690e4b692d49f50929bd9abfa5242cb40d25fa523b3e94f684c9f518b2d4b70ddf45abefb4005df4086aec31ec327d785b6007d286f00000004010000000000002201250000000380000000ff82cb87048b62bb0f197fcb0b6a0b007fcac9c8c7c6c5c4c3c2c1c0bfbe"
+    }
+  ],
+  "requests": [
+    {
+      "path": "/probe",
+      "headers": [
+        ":method",
+        "GET",
+        ":authority",
+        "localhost:52844",
+        ":scheme",
+        "https",
+        ":path",
+        "/probe",
+        "sec-ch-ua",
+        "\"Google Chrome\";v=\"159\", \"Not/A)Brand\";v=\"8\", \"Chromium\";v=\"159\"",
+        "sec-ch-ua-mobile",
+        "?0",
+        "sec-ch-ua-platform",
+        "\"Windows\"",
+        "upgrade-insecure-requests",
+        "1",
+        "user-agent",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
+        "accept",
+        "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+        "sec-fetch-site",
+        "none",
+        "sec-fetch-mode",
+        "navigate",
+        "sec-fetch-user",
+        "?1",
+        "sec-fetch-dest",
+        "document",
+        "accept-encoding",
+        "gzip, deflate, br, zstd",
+        "accept-language",
+        "en-US,en;q=0.9",
+        "priority",
+        "u=0, i"
+      ],
+      "connection": 0
+    },
+    {
+      "path": "/probe?reuse=1",
+      "headers": [
+        ":method",
+        "GET",
+        ":authority",
+        "localhost:52844",
+        ":scheme",
+        "https",
+        ":path",
+        "/probe?reuse=1",
+        "sec-ch-ua",
+        "\"Google Chrome\";v=\"159\", \"Not/A)Brand\";v=\"8\", \"Chromium\";v=\"159\"",
+        "sec-ch-ua-mobile",
+        "?0",
+        "sec-ch-ua-platform",
+        "\"Windows\"",
+        "upgrade-insecure-requests",
+        "1",
+        "user-agent",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
+        "accept",
+        "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+        "sec-fetch-site",
+        "none",
+        "sec-fetch-mode",
+        "navigate",
+        "sec-fetch-user",
+        "?1",
+        "sec-fetch-dest",
+        "document",
+        "accept-encoding",
+        "gzip, deflate, br, zstd",
+        "accept-language",
+        "en-US,en;q=0.9",
+        "priority",
+        "u=0, i"
+      ],
+      "connection": 0
+    },
+    {
+      "path": "/probe",
+      "headers": [
+        ":method",
+        "GET",
+        ":authority",
+        "localhost:52844",
+        ":scheme",
+        "https",
+        ":path",
+        "/probe",
+        "sec-ch-ua",
+        "\"Google Chrome\";v=\"159\", \"Not/A)Brand\";v=\"8\", \"Chromium\";v=\"159\"",
+        "sec-ch-ua-mobile",
+        "?0",
+        "sec-ch-ua-platform",
+        "\"Windows\"",
+        "upgrade-insecure-requests",
+        "1",
+        "user-agent",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
+        "accept",
+        "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+        "sec-fetch-site",
+        "none",
+        "sec-fetch-mode",
+        "navigate",
+        "sec-fetch-user",
+        "?1",
+        "sec-fetch-dest",
+        "document",
+        "accept-encoding",
+        "gzip, deflate, br, zstd",
+        "accept-language",
+        "en-US,en;q=0.9",
+        "priority",
+        "u=0, i"
+      ],
+      "connection": 1
+    },
+    {
+      "path": "/probe?reuse=1",
+      "headers": [
+        ":method",
+        "GET",
+        ":authority",
+        "localhost:52844",
+        ":scheme",
+        "https",
+        ":path",
+        "/probe?reuse=1",
+        "sec-ch-ua",
+        "\"Google Chrome\";v=\"159\", \"Not/A)Brand\";v=\"8\", \"Chromium\";v=\"159\"",
+        "sec-ch-ua-mobile",
+        "?0",
+        "sec-ch-ua-platform",
+        "\"Windows\"",
+        "upgrade-insecure-requests",
+        "1",
+        "user-agent",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
+        "accept",
+        "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+        "sec-fetch-site",
+        "none",
+        "sec-fetch-mode",
+        "navigate",
+        "sec-fetch-user",
+        "?1",
+        "sec-fetch-dest",
+        "document",
+        "accept-encoding",
+        "gzip, deflate, br, zstd",
+        "accept-language",
+        "en-US,en;q=0.9",
+        "priority",
+        "u=0, i"
+      ],
+      "connection": 1
+    }
+  ]
+}

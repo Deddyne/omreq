@@ -32,8 +32,8 @@ import { createClient, isOmreqError } from 'omreq';
 // One client per configuration (profile, proxy, base URL). Reuse it: it owns the
 // connection pool, TLS session cache and cookie jar.
 const client = createClient({
-  // profile: 'chrome' is the default (newest bundled Chrome); 'chrome158', 'chrome157';
-  // 'neutral' disables browser emulation.
+  // profile: 'chrome' is the default (newest bundled Chrome); 'chrome-win', 'chrome-macos',
+  // 'chrome159-win', 'chrome158', 'chrome157'; 'neutral' disables browser emulation.
   // proxy: 'http://user:pass@host:8080' | 'socks5h://host:1080' | 'env',
   // baseUrl: 'https://api.example.com/v1/',
 });
@@ -74,15 +74,22 @@ try {
 - Timeouts in milliseconds: `connectMs` on the client, `timeouts: { headersMs, totalMs,
   bodyIdleMs }` on the client or per request. Cancel with `signal`.
 - Cookies are stored per client automatically; `client.cookies.getCookies(url)`,
-  `setCookie(str, url)`, `clear()`. Disable with `cookies: false`.
-- Keep the profile's Chrome headers. Override only what the request needs (for JSON APIs:
-  `accept`, `sec-fetch-mode: 'cors'`, `sec-fetch-dest: 'empty'`). Remove an inherited
-  header with `null`.
+  `setCookie(str, url)`, `exportAll()`, `importCookies(records)`, `clear()`. Disable with
+  `cookies: false`.
+- Keep the profile's Chrome headers, or use `headersMode: 'replace'` (with `decompress: true`
+  when setting `accept-encoding`) for exact per-request HTTP/2 and HTTP/3 wire order without
+  inheriting navigation headers. Remove an inherited header in merge mode with `null`.
+- Idle connection management: configure `idleConnectionTimeoutMs` or opt-in
+  `http2KeepAliveIntervalMs`, and drop idle pooled TCP/QUIC sockets with
+  `await client.evictIdleConnections()`.
+- Standalone executables & workers: `bun build --compile` (including `--aot`) works out of
+  the box; use `omreq/bun-plugin` for cross-compilation. `createClient()` also works inside
+  Node.js and Bun `worker_threads`.
 - Do not set `NODE_TLS_REJECT_UNAUTHORIZED` or pass an `agent`; omreq does not use Node's
   TLS stack. Extra CA: `ca: pemString`.
 - HTTP/3 is automatic, as in Chrome: origins that advertise `h3` (Alt-Svc or DNS HTTPS
-  record) are reached over QUIC (`res.httpVersion === '3'`), with TCP fallback. Proxied
-  clients stay on TCP; `http3: false` turns it off.
+  record on macOS, Linux and Windows) are reached over QUIC (`res.httpVersion === '3'`),
+  with TCP fallback. Proxied clients stay on TCP; `http3: false` turns it off.
 
 ## Limits of the tool
 

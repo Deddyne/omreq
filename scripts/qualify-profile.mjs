@@ -142,11 +142,17 @@ if (writeReferences) {
     const { chrome } = JSON.parse(await readFile(`${out}/http3-node.json`, 'utf8'));
     await writeFile(`${refs}/http3-capture.json`, `${JSON.stringify(chrome, null, 2)}\n`);
   }
+  const osLabel =
+    profile.target.platform === 'macos'
+      ? 'macOS'
+      : profile.target.platform === 'windows'
+        ? 'Windows'
+        : profile.target.platform;
   await writeFile(
     `${refs}/README.md`,
-    `# Chrome ${entry.major} reference evidence
+    `# Chrome ${entry.major} (${osLabel}) reference evidence
 
-Captured on macOS ${profile.target.architecture} from the installed Chrome ${profile.target.version}
+Captured on ${osLabel} ${profile.target.architecture} from the installed Chrome ${profile.target.version}
 by \`pnpm profile:new\` (or \`pnpm profile:qualify --profile ${entry.name} --write-references\`),
 after the profile matched it byte for byte.
 
