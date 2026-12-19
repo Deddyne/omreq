@@ -12,13 +12,18 @@ mod qpack;
 use std::{
     collections::{BTreeMap, HashMap},
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use btls::x509::{X509, store::X509StoreBuilder};
 use http::{HeaderMap, HeaderName, HeaderValue};
 use quic::{ClientConfig, ConnectionId, Endpoint, EndpointConfig, crypto::btls::QuicClientConfig};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use self::{conn::H3Connection, profile::Http3Profile};
@@ -50,6 +55,8 @@ struct Alternative {
 }
 
 type Slot = Arc<tokio::sync::Mutex<Option<Arc<H3Connection>>>>;
+type HttpsEndpoint = (Option<String>, u16);
+type HttpsRecordCache = HashMap<String, (Instant, Option<HttpsEndpoint>)>;
 
 /// Why a request did not get a response over HTTP/3.
 pub(crate) enum SendError {
@@ -74,13 +81,25 @@ pub(crate) struct Http3 {
     tls: QuicClientConfig,
     mode: Mode,
     connect_timeout: Duration,
+    max_connections: usize,
     resolve: BTreeMap<String, Vec<IpAddr>>,
     name_servers: Vec<SocketAddr>,
     pool: Mutex<HashMap<String, Slot>>,
     alt_svc: Mutex<HashMap<String, Alternative>>,
-    https_records: Mutex<HashMap<String, (Instant, Option<u16>)>>,
+    https_records: Mutex<HttpsRecordCache>,
     broken: Mutex<HashMap<String, Instant>>,
-    closed: std::sync::atomic::AtomicBool,
+    closed: CancellationToken,
+    handshakes: AtomicUsize,
+    drained: Notify,
+}
+
+struct HandshakeGuard(Arc<Http3>);
+impl Drop for HandshakeGuard {
+    fn drop(&mut self) {
+        if self.0.handshakes.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.drained.notify_waiters();
+        }
+    }
 }
 
 /// Trust roots for QUIC handshakes, built like the TCP client's: the trust store, the
@@ -115,8 +134,14 @@ fn roots(
         }
     }
     if let Some(ca) = ca {
-        for cert in X509::stack_from_pem(ca.as_bytes()).map_err(|_| failed())? {
-            builder.add_cert(cert).map_err(|_| failed())?;
+        let parsed = X509::stack_from_pem(ca.as_bytes()).map_err(|_| failed())?;
+        if parsed.is_empty() {
+            return Err(failed());
+        }
+        for cert in parsed {
+            // Ignore duplicate-certificate errors when a custom CA bundle also carries
+            // roots already loaded from the bundled or Chromium trust store.
+            let _ = builder.add_cert(cert);
         }
     }
     Ok(builder.build())
@@ -140,14 +165,25 @@ impl Http3 {
             tls,
             mode,
             connect_timeout: conn::handshake_timeout(config.connect_ms),
+            max_connections: config.max_connections.max(1),
             resolve: config.resolve.clone(),
             name_servers: dns::system_name_servers(),
             pool: Mutex::new(HashMap::new()),
             alt_svc: Mutex::new(HashMap::new()),
             https_records: Mutex::new(HashMap::new()),
             broken: Mutex::new(HashMap::new()),
-            closed: std::sync::atomic::AtomicBool::new(false),
+            closed: CancellationToken::new(),
+            handshakes: AtomicUsize::new(0),
+            drained: Notify::new(),
         })
+    }
+
+    pub(crate) fn active_handshakes(&self) -> usize {
+        self.handshakes.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn drained(&self) -> tokio::sync::futures::Notified<'_> {
+        self.drained.notified()
     }
 
     /// Remembers the `Alt-Svc` of a response from `origin` (RFC 7838).
@@ -155,21 +191,29 @@ impl Http3 {
         if url.scheme() != "https" {
             return;
         }
+        let values: Vec<&str> = headers
+            .get_all(http::header::ALT_SVC)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .filter(|v| !v.trim().is_empty())
+            .collect();
+        if values.is_empty() {
+            return;
+        }
         let origin = url.origin().ascii_serialization();
-        for value in headers.get_all(http::header::ALT_SVC) {
-            let Ok(value) = value.to_str() else { continue };
-            match parse_alt_svc(value) {
-                Some(None) => {
-                    lock(&self.alt_svc).remove(&origin);
+        let combined = values.join(", ");
+        match parse_alt_svc(&combined) {
+            Some(Some(alternative)) => {
+                let mut cache = lock(&self.alt_svc);
+                if cache.len() >= MAX_HOSTS {
+                    cache.clear();
                 }
-                Some(Some(alternative)) => {
-                    let mut cache = lock(&self.alt_svc);
-                    if cache.len() >= MAX_HOSTS {
-                        cache.clear();
-                    }
-                    cache.insert(origin.clone(), alternative);
-                }
-                None => {}
+                cache.insert(origin, alternative);
+            }
+            // RFC 7838 section 3: a new Alt-Svc header (including `clear` or one without
+            // `h3`) replaces any previously cached alternative for the origin.
+            Some(None) | None => {
+                lock(&self.alt_svc).remove(&origin);
             }
         }
     }
@@ -186,9 +230,19 @@ impl Http3 {
         if self.is_broken(&origin) {
             return None;
         }
+        let resolved_pin = self.resolve.contains_key(&host.to_ascii_lowercase());
         if let Some(alternative) = lock(&self.alt_svc).get(&origin).cloned()
             && alternative.expires > now
         {
+            // Do not let a remote Alt-Svc bypass an explicit `--resolve` host pin.
+            if resolved_pin
+                && alternative
+                    .host
+                    .as_deref()
+                    .is_some_and(|alt| !alt.eq_ignore_ascii_case(&host))
+            {
+                return None;
+            }
             return Some((alternative.host.unwrap_or(host), alternative.port));
         }
         // HTTPS records name the default port's service; other ports and IP literals have none.
@@ -199,17 +253,20 @@ impl Http3 {
         {
             return None;
         }
-        if self.resolve.contains_key(&host.to_ascii_lowercase()) || self.name_servers.is_empty() {
+        if resolved_pin || self.name_servers.is_empty() {
             return None;
         }
-        let cached = lock(&self.https_records).get(&host).copied();
-        let h3_port = match cached {
-            Some((expires, h3_port)) if expires > now => h3_port,
+        let cached = lock(&self.https_records).get(&host).cloned();
+        let h3_endpoint = match cached {
+            Some((expires, endpoint)) if expires > now => endpoint,
             _ => {
                 let timeout = DNS_TIMEOUT.min(self.connect_timeout);
                 let record = dns::lookup(&self.name_servers, &host, timeout).await;
-                let (ttl, h3_port) = match record {
-                    Some(record) => (record.ttl.clamp(60, 3600), record.h3_port),
+                let (ttl, endpoint) = match record {
+                    Some(record) => (
+                        record.ttl.clamp(60, 3600),
+                        record.h3_port.map(|p| (record.target, p)),
+                    ),
                     None => (60, None),
                 };
                 let mut cache = lock(&self.https_records);
@@ -220,13 +277,13 @@ impl Http3 {
                     host.clone(),
                     (
                         Instant::now() + Duration::from_secs(u64::from(ttl)),
-                        h3_port,
+                        endpoint.clone(),
                     ),
                 );
-                h3_port
+                endpoint
             }
         };
-        h3_port.map(|p| (host, p))
+        h3_endpoint.map(|(target, p)| (target.unwrap_or(host), p))
     }
 
     /// Whether HTTP/3 to `origin` failed recently.
@@ -272,12 +329,18 @@ impl Http3 {
         self: &Arc<Self>,
         url: &Url,
     ) -> Result<Option<Arc<H3Connection>>> {
+        if self.closed.is_cancelled() {
+            return Err(Error::new("ERR_CLIENT_CLOSED", "queue", "Client is closed"));
+        }
         if url.scheme() != "https" {
             return Ok(None);
         }
         let Some((host, port)) = self.alternative(url).await else {
             return Ok(None);
         };
+        if self.closed.is_cancelled() {
+            return Err(Error::new("ERR_CLIENT_CLOSED", "queue", "Client is closed"));
+        }
         let origin = url.origin().ascii_serialization();
         let key = format!("{origin} {host}:{port}");
         let slot = {
@@ -288,10 +351,31 @@ impl Http3 {
             Some(slot) => slot,
             None => {
                 self.prune();
-                lock(&self.pool).entry(key).or_default().clone()
+                let mut pool = lock(&self.pool);
+                if self.closed.is_cancelled() {
+                    return Err(Error::new("ERR_CLIENT_CLOSED", "queue", "Client is closed"));
+                }
+                if !pool.contains_key(&key) && pool.len() >= self.max_connections {
+                    // Evict an idle slot so QUIC UDP sockets remain bounded by `maxConnections`.
+                    let victim = pool
+                        .iter()
+                        .find(|(_, s)| Arc::strong_count(s) == 1 && s.try_lock().is_ok())
+                        .map(|(k, _)| k.clone());
+                    if let Some(victim) = victim
+                        && let Some(evicted) = pool.remove(&victim)
+                        && let Ok(guard) = evicted.try_lock()
+                        && let Some(conn) = guard.as_ref()
+                    {
+                        conn.close();
+                    }
+                }
+                pool.entry(key).or_default().clone()
             }
         };
         let mut guard = slot.lock_owned().await;
+        if self.closed.is_cancelled() {
+            return Err(Error::new("ERR_CLIENT_CLOSED", "queue", "Client is closed"));
+        }
         if let Some(connection) = guard.as_ref()
             && connection.is_usable()
         {
@@ -303,19 +387,31 @@ impl Http3 {
         }
         *guard = None;
         // The handshake runs to its end in its own task, holding the slot, so a request that
-        // is abandoned meanwhile still leaves the outcome for the requests after it.
+        // is abandoned meanwhile still leaves the outcome for the requests after it — while
+        // `Http3::close()` cancels it promptly and awaits its completion.
         let this = self.clone();
         let url = url.clone();
+        self.handshakes.fetch_add(1, Ordering::SeqCst);
+        let handshake_guard = HandshakeGuard(self.clone());
         let task = tokio::spawn(async move {
+            let _handshake = handshake_guard;
             let server_name = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
-            match this.connect(server_name, &host, port).await {
-                Ok(connection) if this.closed.load(std::sync::atomic::Ordering::SeqCst) => {
-                    connection.close();
-                    Err(Error::new("ERR_CLIENT_CLOSED", "queue", "Client is closed"))
+            let outcome = tokio::select! {
+                biased;
+                _ = this.closed.cancelled() => {
+                    return Err(Error::new("ERR_CLIENT_CLOSED", "queue", "Client is closed"));
                 }
+                outcome = this.connect(server_name, &host, port) => outcome,
+            };
+            match outcome {
                 Ok(connection) => {
-                    lock(&this.broken).remove(&url.origin().ascii_serialization());
                     *guard = Some(connection.clone());
+                    if this.closed.is_cancelled() {
+                        *guard = None;
+                        connection.close();
+                        return Err(Error::new("ERR_CLIENT_CLOSED", "queue", "Client is closed"));
+                    }
+                    lock(&this.broken).remove(&url.origin().ascii_serialization());
                     Ok(Some(connection))
                 }
                 Err(_) if this.mode == Mode::Auto => {
@@ -472,10 +568,10 @@ impl Http3 {
     }
 
     pub(crate) fn close(&self) {
-        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.closed.cancel();
         for slot in lock(&self.pool).drain().map(|(_, slot)| slot) {
-            if let Ok(slot) = slot.try_lock()
-                && let Some(connection) = slot.as_ref()
+            if let Ok(mut slot) = slot.try_lock()
+                && let Some(connection) = slot.take()
             {
                 connection.close();
             }
@@ -525,9 +621,23 @@ fn parse_alt_svc(value: &str) -> Option<Option<Alternative>> {
             continue;
         }
         let authority = authority.trim().trim_matches('"');
-        let (host, port) = authority.rsplit_once(':')?;
+        let Some((host, port)) = authority.rsplit_once(':') else {
+            continue;
+        };
         let Ok(port) = port.parse::<u16>() else {
             continue;
+        };
+        if port == 0 {
+            continue;
+        }
+        let host = if host.is_empty() {
+            None
+        } else {
+            // Reject malformed hosts (e.g. unbracketed IPv6 like `h3="::1"`).
+            if url::Host::parse(host).is_err() {
+                continue;
+            }
+            Some(host.to_owned())
         };
         let mut max_age = 86400u64;
         for parameter in parts {
@@ -538,7 +648,7 @@ fn parse_alt_svc(value: &str) -> Option<Option<Alternative>> {
             }
         }
         return Some(Some(Alternative {
-            host: (!host.is_empty()).then(|| host.to_owned()),
+            host,
             port,
             expires: Instant::now() + Duration::from_secs(max_age.min(30 * 86400)),
         }));
@@ -562,5 +672,16 @@ mod tests {
         assert_eq!((alt.host.as_deref(), alt.port), (Some("alt.example"), 8443));
         assert!(parse_alt_svc("clear").unwrap().is_none());
         assert!(parse_alt_svc(r#"h2=":443""#).is_none());
+        // Malformed earlier h3 entry does not abort scanning a valid later h3 entry.
+        let recovered = parse_alt_svc(r#"h3="bad", h3=":0", h3="::1", h3="ok.example:443""#)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (recovered.host.as_deref(), recovered.port),
+            (Some("ok.example"), 443)
+        );
+        // Port 0 and unbracketed IPv6 hosts are rejected.
+        assert!(parse_alt_svc(r#"h3=":0""#).is_none());
+        assert!(parse_alt_svc(r#"h3="::1""#).is_none());
     }
 }

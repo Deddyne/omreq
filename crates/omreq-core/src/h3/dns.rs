@@ -10,15 +10,28 @@ use std::{
 use tokio::net::UdpSocket;
 
 const TYPE_HTTPS: u16 = 65;
+const CLASS_IN: u16 = 1;
+const KEY_MANDATORY: u16 = 0;
 const KEY_ALPN: u16 = 1;
 const KEY_PORT: u16 = 3;
 
 /// What an HTTPS record says about HTTP/3 for a host.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HttpsRecord {
+    /// Target host if the record delegates to another domain (`None` for root `.`).
+    pub(crate) target: Option<String>,
     /// The port HTTP/3 is offered on, `None` when no service record lists `h3`.
     pub(crate) h3_port: Option<u16>,
     pub(crate) ttl: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ParseResult {
+    /// Unrelated, truncated-header, or wrong transaction ID packet: keep waiting.
+    Ignore,
+    /// Matching transaction ID error or truncated response: stop waiting on this server.
+    Error,
+    Record(HttpsRecord),
 }
 
 /// Name servers from `/etc/resolv.conf`.
@@ -26,9 +39,25 @@ pub(crate) fn system_name_servers() -> Vec<SocketAddr> {
     let Ok(text) = std::fs::read_to_string("/etc/resolv.conf") else {
         return Vec::new();
     };
+    parse_resolv_conf(&text)
+}
+
+fn parse_resolv_conf(text: &str) -> Vec<SocketAddr> {
     text.lines()
-        .filter_map(|line| line.trim().strip_prefix("nameserver"))
-        .filter_map(|rest| rest.trim().split('%').next()?.parse::<IpAddr>().ok())
+        .filter_map(|line| {
+            let uncommented = line.split(['#', ';']).next()?.trim();
+            let mut parts = uncommented.split_whitespace();
+            if parts.next()? != "nameserver" {
+                return None;
+            }
+            let addr = parts.next()?;
+            // Link-local IPv6 zone IDs (`%eth0`) cannot be represented in `SocketAddr::new`
+            // without a scope ID; skip them rather than stripping the zone.
+            if addr.contains('%') {
+                return None;
+            }
+            addr.parse::<IpAddr>().ok()
+        })
         .map(|ip| SocketAddr::new(ip, 53))
         .take(3)
         .collect()
@@ -48,7 +77,7 @@ fn query(id: u16, host: &str) -> Option<Vec<u8>> {
     }
     out.push(0);
     out.extend_from_slice(&TYPE_HTTPS.to_be_bytes());
-    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&CLASS_IN.to_be_bytes());
     // OPT pseudo-record: root name, type 41, 1232-byte UDP payload, no flags.
     out.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0]);
     Some(out)
@@ -59,12 +88,53 @@ fn skip_name(message: &[u8], mut at: usize) -> Option<usize> {
     loop {
         let length = *message.get(at)?;
         match length & 0xc0 {
-            0xc0 => return Some(at + 2),
+            0xc0 => return message.get(at + 1).map(|_| at + 2),
             0x00 if length == 0 => return Some(at + 1),
-            0x00 => at += 1 + length as usize,
+            0x00 => {
+                let next = at.checked_add(1 + length as usize)?;
+                if next > message.len() {
+                    return None;
+                }
+                at = next;
+            }
             _ => return None,
         }
     }
+}
+
+/// Reads an uncompressed TargetName inside SVCB/HTTPS RDATA (RFC 9460 section 2.2).
+/// Returns `(None, next_offset)` for the root label `.`, or `(Some(domain), next_offset)`.
+fn read_target_name(data: &[u8], mut at: usize) -> Option<(Option<String>, usize)> {
+    let mut labels = Vec::new();
+    loop {
+        let length = *data.get(at)?;
+        if length == 0 {
+            at += 1;
+            break;
+        }
+        if length & 0xc0 != 0 {
+            return None;
+        }
+        let end = at.checked_add(1 + length as usize)?;
+        let label = std::str::from_utf8(data.get(at + 1..end)?).ok()?;
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return None;
+        }
+        labels.push(label);
+        at = end;
+        if labels.len() > 127 {
+            return None;
+        }
+    }
+    let target = if labels.is_empty() {
+        None
+    } else {
+        Some(labels.join("."))
+    };
+    Some((target, at))
 }
 
 fn u16_at(message: &[u8], at: usize) -> Option<u16> {
@@ -73,70 +143,152 @@ fn u16_at(message: &[u8], at: usize) -> Option<u16> {
     ))
 }
 
-fn parse(message: &[u8], id: u16) -> Option<HttpsRecord> {
-    if message.len() < 12 || u16_at(message, 0)? != id || message[2] & 0x80 == 0 {
-        return None;
+fn parse(message: &[u8], id: u16) -> ParseResult {
+    if message.len() < 12 || u16_at(message, 0) != Some(id) || message[2] & 0x80 == 0 {
+        return ParseResult::Ignore;
     }
     // Truncated, or an error other than "no such name".
     let rcode = message[3] & 0x0f;
     if message[2] & 0x02 != 0 || (rcode != 0 && rcode != 3) {
-        return None;
+        return ParseResult::Error;
     }
-    let questions = u16_at(message, 4)?;
-    let answers = u16_at(message, 6)?;
+    let Some(questions) = u16_at(message, 4) else {
+        return ParseResult::Error;
+    };
+    let Some(answers) = u16_at(message, 6) else {
+        return ParseResult::Error;
+    };
     let mut at = 12;
     for _ in 0..questions {
-        at = skip_name(message, at)? + 4;
+        let Some(next) = skip_name(message, at).and_then(|o| o.checked_add(4)) else {
+            return ParseResult::Error;
+        };
+        if next > message.len() {
+            return ParseResult::Error;
+        }
+        at = next;
     }
     let mut record = HttpsRecord {
+        target: None,
         h3_port: None,
         ttl: 300,
     };
+    let mut candidates: Vec<(u16, Option<String>, u16, u32)> = Vec::new();
     for _ in 0..answers {
-        at = skip_name(message, at)?;
-        let kind = u16_at(message, at)?;
-        let ttl = u32::from_be_bytes(message.get(at + 4..at + 8)?.try_into().ok()?);
-        let length = u16_at(message, at + 8)? as usize;
-        let data = message.get(at + 10..at + 10 + length)?;
+        let Some(after_name) = skip_name(message, at) else {
+            return ParseResult::Error;
+        };
+        at = after_name;
+        let Some(kind) = u16_at(message, at) else {
+            return ParseResult::Error;
+        };
+        let Some(class) = u16_at(message, at + 2) else {
+            return ParseResult::Error;
+        };
+        let Some(ttl) = message
+            .get(at + 4..at + 8)
+            .and_then(|s| s.try_into().ok())
+            .map(u32::from_be_bytes)
+        else {
+            return ParseResult::Error;
+        };
+        let Some(length) = u16_at(message, at + 8).map(usize::from) else {
+            return ParseResult::Error;
+        };
+        let Some(data) = message.get(at + 10..at + 10 + length) else {
+            return ParseResult::Error;
+        };
         at += 10 + length;
-        if kind != TYPE_HTTPS {
+        if kind != TYPE_HTTPS || class != CLASS_IN {
             continue;
         }
-        let priority = u16_at(data, 0)?;
+        let Some(priority) = u16_at(data, 0) else {
+            continue;
+        };
         // AliasMode records point elsewhere; only ServiceMode records carry parameters.
         if priority == 0 {
             continue;
         }
-        let mut cursor = skip_name(data, 2)?;
+        let Some((target, mut cursor)) = read_target_name(data, 2) else {
+            continue;
+        };
         let mut h3 = false;
         let mut port = None;
-        while cursor + 4 <= data.len() {
-            let key = u16_at(data, cursor)?;
-            let len = u16_at(data, cursor + 2)? as usize;
-            let value = data.get(cursor + 4..cursor + 4 + len)?;
+        let mut malformed = false;
+        let mut mandatory_unsupported = false;
+        while cursor < data.len() {
+            let Some(key) = u16_at(data, cursor) else {
+                malformed = true;
+                break;
+            };
+            let Some(len) = u16_at(data, cursor + 2).map(usize::from) else {
+                malformed = true;
+                break;
+            };
+            let Some(value) = data.get(cursor + 4..cursor + 4 + len) else {
+                malformed = true;
+                break;
+            };
             cursor += 4 + len;
             match key {
+                KEY_MANDATORY => {
+                    if value.is_empty() || value.len() % 2 != 0 {
+                        malformed = true;
+                        break;
+                    }
+                    for pair in value.as_chunks::<2>().0 {
+                        let req = u16::from_be_bytes([pair[0], pair[1]]);
+                        if !matches!(req, KEY_ALPN | KEY_PORT) {
+                            mandatory_unsupported = true;
+                        }
+                    }
+                }
                 KEY_ALPN => {
                     let mut i = 0;
                     while i < value.len() {
                         let n = value[i] as usize;
-                        if value.get(i + 1..i + 1 + n) == Some(b"h3") {
+                        if n == 0 || i + 1 + n > value.len() {
+                            malformed = true;
+                            break;
+                        }
+                        if &value[i + 1..i + 1 + n] == b"h3" {
                             h3 = true;
                         }
                         i += 1 + n;
                     }
+                    if malformed {
+                        break;
+                    }
                 }
-                KEY_PORT => port = u16_at(value, 0),
+                KEY_PORT => {
+                    if value.len() != 2 {
+                        malformed = true;
+                        break;
+                    }
+                    let p = u16::from_be_bytes([value[0], value[1]]);
+                    if p == 0 {
+                        malformed = true;
+                        break;
+                    }
+                    port = Some(p);
+                }
                 _ => {}
             }
         }
+        if malformed || mandatory_unsupported {
+            continue;
+        }
         record.ttl = ttl;
         if h3 {
-            record.h3_port = Some(port.unwrap_or(443));
-            return Some(record);
+            candidates.push((priority, target, port.unwrap_or(443), ttl));
         }
     }
-    Some(record)
+    if let Some((_, target, port, ttl)) = candidates.into_iter().min_by_key(|(p, _, _, _)| *p) {
+        record.target = target;
+        record.h3_port = Some(port);
+        record.ttl = ttl;
+    }
+    ParseResult::Record(record)
 }
 
 /// Looks up the HTTPS record of `host`, asking every name server at once and taking the first
@@ -165,8 +317,10 @@ pub(crate) async fn lookup(
             let mut buf = vec![0u8; 4096];
             loop {
                 let n = socket.recv(&mut buf).await.ok()?;
-                if let Some(record) = parse(&buf[..n], id) {
-                    return Some(record);
+                match parse(&buf[..n], id) {
+                    ParseResult::Record(record) => return Some(record),
+                    ParseResult::Error => return None,
+                    ParseResult::Ignore => continue,
                 }
             }
         });
@@ -211,17 +365,85 @@ mod tests {
         ];
         assert_eq!(
             parse(&answer(7, &rdata), 7),
-            Some(HttpsRecord {
+            ParseResult::Record(HttpsRecord {
+                target: None,
                 h3_port: Some(8443),
-                ttl: 3600
+                ttl: 3600,
+            })
+        );
+        // Non-root TargetName `cdn.example.com.`.
+        let delegated = [
+            0, 1, 3, b'c', b'd', b'n', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o',
+            b'm', 0, 0, 1, 0, 3, 2, b'h', b'3',
+        ];
+        assert_eq!(
+            parse(&answer(7, &delegated), 7),
+            ParseResult::Record(HttpsRecord {
+                target: Some("cdn.example.com".into()),
+                h3_port: Some(443),
+                ttl: 3600,
+            })
+        );
+        // Unsupported mandatory key (e.g. key 5 = ech) skips the record.
+        let unsupported_mandatory = [0, 1, 0, 0, 0, 0, 2, 0, 5, 0, 1, 0, 3, 2, b'h', b'3'];
+        assert_eq!(
+            parse(&answer(7, &unsupported_mandatory), 7),
+            ParseResult::Record(HttpsRecord {
+                target: None,
+                h3_port: None,
+                ttl: 300,
+            })
+        );
+        // Port 0 is rejected.
+        let port_zero = [0, 1, 0, 0, 1, 0, 3, 2, b'h', b'3', 0, 3, 0, 2, 0, 0];
+        assert_eq!(
+            parse(&answer(7, &port_zero), 7),
+            ParseResult::Record(HttpsRecord {
+                target: None,
+                h3_port: None,
+                ttl: 300,
             })
         );
         let h2_only = [0, 1, 0, 0, 1, 0, 3, 2, b'h', b'2'];
-        assert_eq!(parse(&answer(7, &h2_only), 7).unwrap().h3_port, None);
-        assert_eq!(parse(&answer(7, &rdata), 8), None);
-        // Short or empty datagrams are ignored, not indexed.
+        assert_eq!(
+            parse(&answer(7, &h2_only), 7),
+            ParseResult::Record(HttpsRecord {
+                target: None,
+                h3_port: None,
+                ttl: 3600,
+            })
+        );
+        // Mismatched ID is ignored; matching ID with NOTIMP/TC returns Error immediately.
+        assert_eq!(parse(&answer(7, &rdata), 8), ParseResult::Ignore);
+        let mut notimp = answer(7, &rdata);
+        notimp[3] = 0x84; // RCODE=4 (NOTIMP)
+        assert_eq!(parse(&notimp, 7), ParseResult::Error);
+        let mut truncated = answer(7, &rdata);
+        truncated[2] |= 0x02; // TC=1
+        assert_eq!(parse(&truncated, 7), ParseResult::Error);
         for short in [&[][..], &[0, 7], &[0, 7, 0x81, 0x80, 0, 1]] {
-            assert_eq!(parse(short, 7), None);
+            assert_eq!(parse(short, 7), ParseResult::Ignore);
         }
+    }
+
+    #[test]
+    fn parses_resolv_conf_comments_and_zones() {
+        let conf = "\
+# comment
+nameserver 1.1.1.1 # inline comment
+nameserver\t8.8.8.8 ; semicolon comment
+nameserver fe80::1%eth0
+nameserverfoo 9.9.9.9
+nameserver 2606:4700:4700::1111
+";
+        let servers = parse_resolv_conf(conf);
+        assert_eq!(
+            servers,
+            vec![
+                "1.1.1.1:53".parse().unwrap(),
+                "8.8.8.8:53".parse().unwrap(),
+                "[2606:4700:4700::1111]:53".parse().unwrap(),
+            ]
+        );
     }
 }

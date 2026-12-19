@@ -84,11 +84,17 @@ for (const entry of chromeProfiles().filter(hasReferences)) {
       const chrome = capture.connections.find(
         (c) => c.label === 'chrome' && c.frames.some((f) => f.type === 1),
       );
-      const relevant = (frames) =>
+      // SETTINGS ACK (type 4, flags 1) is sent in reply to the server's SETTINGS
+      // frame, so its position relative to WINDOW_UPDATE / HEADERS(1) depends on
+      // loopback timing. Compare client-initiated frames in exact order and
+      // separately verify the ACK frame matches Chrome's.
+      const isSettingsAck = (f) => f.type === 4 && (f.flags & 1) === 1;
+      const initiated = (frames) =>
         frames
-          .filter((f) => f.type === 4 || f.type === 8 || f.type === 1)
+          .filter((f) => (f.type === 4 && !isSettingsAck(f)) || f.type === 8 || f.type === 1)
           .map((f) => ({ ...f, ...(f.type === 1 ? { length: undefined } : {}) }));
-      assert.deepEqual(relevant(active[0].frames), relevant(chrome.frames));
+      assert.deepEqual(initiated(active[0].frames), initiated(chrome.frames));
+      assert.deepEqual(active[0].frames.filter(isSettingsAck), chrome.frames.filter(isSettingsAck));
       const normalize = (headers) => {
         const result = [];
         for (let i = 0; i < headers.length; i += 2)

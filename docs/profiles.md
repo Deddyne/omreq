@@ -123,6 +123,7 @@ export const profile = defineProfile({
 | `sessionTickets`, `preSharedKey` | session resumption |
 | `alps`, `alpsUseNewCodepoint` | ALPS for `h2` and its codepoint |
 | `certificateCompression` | `['brotli']` or `[]` |
+| `trustAnchorIds` | hex Trust Anchor IDs advertised in ClientHello (matching Chromium roots are trusted) |
 | `renegotiation` | allow TLS 1.2 renegotiation |
 
 ### HTTP/2 (`transport.http2`)

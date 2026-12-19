@@ -97,7 +97,7 @@ function groups(layer: HeaderInput | undefined): Map<string, Pair[]> {
         // `null` (or []) removes an inherited header: an empty group replaces it.
         const n = headerName(key);
         if (TRANSPORT_HEADERS.has(n)) invalid(`Transport manages ${n}`);
-        result.set(n, result.get(n) ?? []);
+        result.set(n, []);
         continue;
       }
       let group: Pair[] | undefined;
@@ -164,7 +164,9 @@ function parseRaw(raw: string): readonly HeaderPair[] {
   let start = 0;
   while (start < raw.length) {
     const split = raw.indexOf('\0', start);
+    if (split === -1) invalid('Invalid raw header block');
     const end = raw.indexOf('\0', split + 1);
+    if (end === -1) invalid('Invalid raw header block');
     pairs.push(Object.freeze([raw.slice(start, split), raw.slice(split + 1, end)] as const));
     start = end + 1;
   }

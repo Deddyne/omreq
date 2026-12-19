@@ -37,6 +37,10 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn unhex(text: &str) -> Vec<u8> {
+    assert!(
+        text.len().is_multiple_of(2),
+        "hex string must have even length"
+    );
     (0..text.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&text[i..i + 2], 16).expect("hex"))
@@ -115,7 +119,7 @@ async fn record(connection: u64, kind: &'static str, mut stream: RecvStream) -> 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter()
         .position(|a| a == name)
-        .map(|i| args[i + 1].clone())
+        .and_then(|i| args.get(i + 1).cloned())
 }
 
 #[tokio::main]
@@ -167,19 +171,22 @@ async fn main() {
                 "event": "connection", "connection": index,
                 "remote": connection.remote_address().to_string(),
             }));
-            // Server control stream: type 0x00, then SETTINGS.
-            if let Ok(mut control) = connection.open_uni().await {
+            // Server control stream: type 0x00, then SETTINGS. Keep open for connection lifetime.
+            let _control = if let Ok(mut control) = connection.open_uni().await {
                 let mut bytes = vec![0x00, 0x04];
                 varint(settings.len() as u64, &mut bytes);
                 bytes.extend_from_slice(&settings);
                 let _ = control.write_all(&bytes).await;
-                // Keep the control stream open for the connection's lifetime.
-                std::mem::forget(control);
-            }
-            if dynamic && let Ok(mut encoder) = connection.open_uni().await {
+                Some(control)
+            } else {
+                None
+            };
+            let _encoder = if dynamic && let Ok(mut encoder) = connection.open_uni().await {
                 let _ = encoder.write_all(ENCODER_STREAM).await;
-                std::mem::forget(encoder);
-            }
+                Some(encoder)
+            } else {
+                None
+            };
             let uni = connection.clone();
             tokio::spawn(async move {
                 while let Ok(stream) = uni.accept_uni().await {

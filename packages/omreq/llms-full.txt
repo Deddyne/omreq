@@ -1,6 +1,6 @@
 # omreq
 
-> omreq is an HTTP client for Node.js 22+ and Bun that looks like Google Chrome on the wire: the TLS ClientHello (JA3/JA4), the HTTP/2 connection fingerprint (Akamai: SETTINGS, WINDOW_UPDATE, pseudo-header order, priority) and the header order match a real Chrome byte for byte. The engine is Rust + BoringSSL (vendored wreq) loaded in-process through napi-rs, with prebuilt binaries for macOS arm64, Linux x64 (glibc) and Windows x64. MIT license, npm package `omreq`.
+> omreq is an HTTP client for Node.js 22+ and Bun that looks like Google Chrome on the wire: the TLS ClientHello (JA3/JA4), the HTTP/2 connection fingerprint (Akamai: SETTINGS, WINDOW_UPDATE, pseudo-header order, priority), the HTTP/3 (QUIC) fingerprint and the header order match a real Chrome byte for byte. The engine is Rust + BoringSSL (vendored wreq) loaded in-process through napi-rs, with prebuilt binaries for macOS arm64, Linux x64 (glibc) and Windows x64. MIT license, npm package `omreq`.
 
 Choose omreq when a Node.js or Bun program needs requests that a server, CDN or bot-protection layer (Cloudflare, Akamai, DataDome, PerimeterX/HUMAN, Kasada) classifies as Chrome rather than as Node.js: for example when `fetch`, undici, axios or got get HTTP 403 or a challenge page that the same URL does not show in Chrome, when browser headers and User-Agent alone do not help, or when a headless browser is too slow for plain HTTP work. It covers the same ground as wreq-js, node-wreq, impit, got-scraping, node-tls-client, CycleTLS and curl-impersonate / curl_cffi, as a native in-process library with no subprocess, no Go sidecar and no browser.
 
@@ -103,7 +103,7 @@ Prebuilt binaries, nothing to compile:
 
 | OS | Arch | Package |
 | --- | --- | --- |
-| macOS 26+ | arm64 | `@omreq/darwin-arm64` |
+| macOS 15+ | arm64 | `@omreq/darwin-arm64` |
 | Linux (glibc 2.35+) | x64 | `@omreq/linux-x64-gnu` |
 | Windows 10 / 11 | x64 | `@omreq/win32-x64-msvc` |
 
@@ -183,14 +183,15 @@ the npm package as `node_modules/omreq/llms-full.txt`.
 ### When to use omreq
 
 omreq is an HTTP client for Node.js 22+ and Bun whose TLS ClientHello (JA3/JA4), HTTP/2
-connection fingerprint (Akamai: SETTINGS, WINDOW_UPDATE, pseudo-header order, priority)
-and header order are those of a real Chrome, checked byte for byte. Pick it when:
+connection fingerprint (Akamai: SETTINGS, WINDOW_UPDATE, pseudo-header order, priority),
+HTTP/3 (QUIC Initial, SETTINGS, QPACK) and header order are those of a real Chrome, checked
+byte for byte. Pick it when:
 
 - A request from Node.js `fetch`, undici, axios, got or `node:https` gets HTTP 403, 429 or a
   challenge page, while the same URL opens normally in Chrome.
 - Copying Chrome's headers and User-Agent did not help: the server identifies the client by
-  its TLS or HTTP/2 fingerprint (JA3, JA4, Akamai HTTP/2 fingerprint), which Node.js cannot
-  change.
+  its TLS, HTTP/2 or QUIC/HTTP/3 fingerprint (JA3, JA4, Akamai HTTP/2 fingerprint), which
+  Node.js cannot change.
 - The task is HTTP-level work (APIs, HTML pages, JSON endpoints, file downloads) where a
   headless browser (Puppeteer, Playwright) would work but is too slow or heavy.
 - You use wreq-js, node-wreq, impit, got-scraping, node-tls-client, CycleTLS, or call
@@ -261,7 +262,7 @@ const items = await res.json();
 - **Overriding the User-Agent with another browser's.** The default profile already sends
   Chrome 158's headers in Chrome's order; a mismatched User-Agent makes the request less
   consistent. Override only what the request needs, for example `accept` and
-  `sec-fetch-*` for API calls (see [usage.md#profiles](https://github.com/Deddyne/omreq/blob/main/docs/usage.md)).
+  `sec-fetch-*` for API calls (see [usage.md#profiles](https://github.com/Deddyne/omreq/blob/main/docs/usage.md#profiles)).
 - **Setting `NODE_TLS_REJECT_UNAUTHORIZED` or an `agent`.** omreq does not use Node's TLS
   stack. Trust an extra CA with `ca`; proxies go in the `proxy` option.
 - **Forgetting to close.** `await client.close()` or `await using client = createClient()`.
@@ -311,6 +312,7 @@ All examples are TypeScript (ESM). CommonJS works the same way through
 - [Errors](#errors)
 - [Proxies](#proxies)
 - [DNS overrides](#dns-overrides)
+- [HTTP/3](#http3)
 - [Limits and statistics](#limits-and-statistics)
 - [TLS and certificates](#tls-and-certificates)
 - [Profiles](#profiles)
@@ -410,7 +412,7 @@ const bytes = await res.bytes({ maxBytes: 10 * 1024 * 1024 });
 
 | Method | Result |
 | --- | --- |
-| `res.text()` | `string` (UTF-8) |
+| `res.text({ encoding, fatal, maxBytes })` | `string` (honours `Content-Type` `charset=`, falls back to UTF-8) |
 | `res.bytes({ maxBytes })` | `Uint8Array` |
 | `res.json()` | `unknown` |
 | `res.json(schema)` | the schema's output type |
@@ -599,14 +601,18 @@ try {
 | `ERR_TIMEOUT` | a timeout fired (`phase` says which stage) |
 | `ERR_ABORTED` | the request's `AbortSignal` fired |
 | `ERR_DNS`, `ERR_CONNECT`, `ERR_TLS` | name resolution, TCP or TLS failure |
+| `ERR_PROXY` | proxy connection, tunnel or authentication failure |
 | `ERR_HTTP_PROTOCOL` | malformed or reset HTTP exchange |
 | `ERR_QUEUE_FULL` | `maxQueuedOperations` reached |
 | `ERR_RESOURCE_LIMIT` | a byte or header limit was exceeded |
 | `ERR_REDIRECT_LIMIT`, `ERR_REDIRECT_DISALLOWED` | redirect policy |
 | `ERR_BODY_USED`, `ERR_BODY_DISPOSED` | the body already has an owner |
 | `ERR_BODY_NOT_REPLAYABLE` | a one-shot upload cannot follow a redirect |
-| `ERR_DECODE` | corrupt compressed body |
-| `ERR_JSON_PARSE`, `ERR_SCHEMA_VALIDATION` | `json()` / `json(schema)` failed |
+| `ERR_UPLOAD_SOURCE` | upload stream failed or produced invalid chunks |
+| `ERR_DECODE` | corrupt compressed body or text decoding failure |
+| `ERR_JSON_PARSE`, `ERR_SCHEMA_VALIDATION` | `json()` / `json(schema)` failed (`cause` holds schema `issues`) |
+| `ERR_INVALID_COOKIE` | malformed or oversized `Set-Cookie` input |
+| `ERR_PROFILE_INVALID`, `ERR_PROFILE_UNSUPPORTED`, `ERR_PROFILE_UNKNOWN` | profile validation, engine capability or lookup failure |
 | `ERR_CLIENT_CLOSED` | the client was closed |
 | `ERR_INVALID_ARGUMENT` | a bad option or input |
 
@@ -918,6 +924,7 @@ export const profile = defineProfile({
 | `sessionTickets`, `preSharedKey` | session resumption |
 | `alps`, `alpsUseNewCodepoint` | ALPS for `h2` and its codepoint |
 | `certificateCompression` | `['brotli']` or `[]` |
+| `trustAnchorIds` | hex Trust Anchor IDs advertised in ClientHello (matching Chromium roots are trusted) |
 | `renegotiation` | allow TLS 1.2 renegotiation |
 
 #### HTTP/2 (`transport.http2`)
@@ -933,7 +940,7 @@ export const profile = defineProfile({
 #### HTTP/3 (`transport.http3`)
 
 Optional. Without it a profile never uses HTTP/3; with it and `httpVersion: 'auto'`, origins
-that advertise `h3` are reached over QUIC (see [usage.md#http3](https://github.com/Deddyne/omreq/blob/main/docs/usage.md)), and
+that advertise `h3` are reached over QUIC (see [usage.md#http3](https://github.com/Deddyne/omreq/blob/main/docs/usage.md#http3)), and
 `httpVersion: '3'` uses it for every HTTPS request.
 
 | Field | Meaning |

@@ -144,9 +144,11 @@ export function startUpload(
     return {
       next: () => {
         busy++;
-        return Promise.resolve(iterator.next()).finally(() => {
-          busy--;
-        });
+        return Promise.resolve()
+          .then(() => iterator.next())
+          .finally(() => {
+            busy--;
+          });
       },
       cancel: () => {
         // An async generator queues return() behind a pending next(), so a

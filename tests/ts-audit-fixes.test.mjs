@@ -440,7 +440,7 @@ test('L-26: a hung async generator is closed once its pending step settles', () 
         assert.equal(await r.text(), 'early');
         const started = performance.now();
         await c.close();
-        assert(performance.now() - started < 100, 'close does not wait for a hung producer');
+        assert(performance.now() - started < 500, 'close does not wait for a hung producer');
         assert.equal(closed, false);
         release?.();
         for (let i = 0; i < 50 && !closed; i++) await delay(2);

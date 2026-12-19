@@ -74,7 +74,7 @@ fn input_err() -> Error {
 }
 #[napi(catch_unwind)]
 pub fn build_info() -> String {
-    serde_json::json!({"version":env!("CARGO_PKG_VERSION"), "bridgeAbi":serde_json::from_str::<serde_json::Value>(include_str!("../../../bridge.json")).expect("bundled bridge version")["abi"],"nodeApi":8,"engineBuildId":BUILD_ID,"capabilities":CAPABILITIES,"transport":"wreq/0.16.4", "tls":"btls/0.5.6+3c1dd080ba617d78c63cd09285d2ce31abcdcbf9", "boringSslRevision":"427ec40cc8edc545253289232e885708c409e5ea", "bundledTrustStores":["webpki-root-certs/1.0.12","chromium-roots/0.1.3"], "cookiePslVersion":omreq_core::COOKIE_PSL_VERSION,"stage":"internal-prototype"}).to_string()
+    serde_json::json!({"version":env!("CARGO_PKG_VERSION"), "bridgeAbi":serde_json::from_str::<serde_json::Value>(include_str!("../../../bridge.json")).expect("bundled bridge version")["abi"],"nodeApi":8,"engineBuildId":BUILD_ID,"capabilities":CAPABILITIES,"transport":"wreq/0.16.5", "tls":"btls/0.5.6+7c07fbab70c6e9cb6dcae08c4311d2a72119f9b1", "boringSslRevision":"427ec40cc8edc545253289232e885708c409e5ea", "bundledTrustStores":["webpki-root-certs/1.0.12","chromium-roots/0.1.3"], "cookiePslVersion":omreq_core::COOKIE_PSL_VERSION,"stage":"release"}).to_string()
 }
 #[napi(catch_unwind)]
 pub fn check_profile(text: String) -> Result<String> {
@@ -271,13 +271,18 @@ impl NativeClient {
         body: Option<Buffer>,
     ) -> Result<PromiseRaw<'env, Started>> {
         let operation = self.core.open_with_id(wire_id(id)?, &url).map_err(err)?;
-        settle::spawn(env, async move {
-            let executed = operation
+        let op = operation.clone();
+        let result = settle::spawn(env, async move {
+            let executed = op
                 .execute_prepared(move || Ok((wire_config(&config)?, body.map(|b| b.to_vec()))))
                 .await
                 .map_err(err)?;
-            Ok(Started::new(&url, executed, operation))
-        })
+            Ok(Started::new(&url, executed, op))
+        });
+        if result.is_err() {
+            operation.cancel("ERR_INTERNAL");
+        }
+        result
     }
     /// Handle of a live operation, or null once it has been cleaned up.
     #[napi(catch_unwind)]

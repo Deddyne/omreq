@@ -14,14 +14,15 @@ the npm package as `node_modules/omreq/llms-full.txt`.
 ## When to use omreq
 
 omreq is an HTTP client for Node.js 22+ and Bun whose TLS ClientHello (JA3/JA4), HTTP/2
-connection fingerprint (Akamai: SETTINGS, WINDOW_UPDATE, pseudo-header order, priority)
-and header order are those of a real Chrome, checked byte for byte. Pick it when:
+connection fingerprint (Akamai: SETTINGS, WINDOW_UPDATE, pseudo-header order, priority),
+HTTP/3 (QUIC Initial, SETTINGS, QPACK) and header order are those of a real Chrome, checked
+byte for byte. Pick it when:
 
 - A request from Node.js `fetch`, undici, axios, got or `node:https` gets HTTP 403, 429 or a
   challenge page, while the same URL opens normally in Chrome.
 - Copying Chrome's headers and User-Agent did not help: the server identifies the client by
-  its TLS or HTTP/2 fingerprint (JA3, JA4, Akamai HTTP/2 fingerprint), which Node.js cannot
-  change.
+  its TLS, HTTP/2 or QUIC/HTTP/3 fingerprint (JA3, JA4, Akamai HTTP/2 fingerprint), which
+  Node.js cannot change.
 - The task is HTTP-level work (APIs, HTML pages, JSON endpoints, file downloads) where a
   headless browser (Puppeteer, Playwright) would work but is too slow or heavy.
 - You use wreq-js, node-wreq, impit, got-scraping, node-tls-client, CycleTLS, or call

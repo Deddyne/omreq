@@ -12,9 +12,16 @@ export interface StandardSchemaV1<Input = unknown, Output = Input> {
       | { readonly value: Output }
       | { readonly issues: readonly unknown[] }
       | Promise<{ readonly value: Output } | { readonly issues: readonly unknown[] }>;
-    readonly types?: { readonly input: Input; readonly output: Output };
+    readonly types?: { readonly input: Input; readonly output: Output } | undefined;
   };
 }
+type StandardSchemaOutput<S extends StandardSchemaV1> = S['~standard'] extends {
+  readonly types?: { readonly output: infer Output } | undefined;
+}
+  ? [Output] extends [never]
+    ? unknown
+    : Output
+  : unknown;
 /** Protocol of the final response. HTTP/1.0 is accepted from legacy servers. */
 export type HttpVersion = '1.0' | '1.1' | '2' | '3';
 export interface ResponseMeta {
@@ -73,6 +80,7 @@ export class OmreqResponse {
   #state: BodyState = 'unread';
   #used = false;
   #disposed: Promise<void> | undefined;
+  #abortDecode: (() => void) | undefined;
   // The whole body, when it arrived together with the headers. The native
   // operation has then already finished.
   #inline: Buffer | undefined;
@@ -161,12 +169,28 @@ export class OmreqResponse {
     this.#state = 'reading';
   }
   #iterator(): AsyncIterableIterator<Uint8Array> {
-    const raw = this.#rawIterator();
-    return this.#codings
-      ? decodeIterator(raw, this.#codings, this.#limit, () => this.#ended('errored'))
-      : raw;
+    if (!this.#codings) return this.#rawIterator(false);
+    const raw = this.#rawIterator(true);
+    const decoded = decodeIterator(
+      raw,
+      this.#codings,
+      this.#limit,
+      () => {
+        this.#abortDecode = undefined;
+        this.#ended('consumed');
+      },
+      async () => {
+        this.#abortDecode = undefined;
+        this.#operation?.cancel('ERR_BODY_DISPOSED');
+        await this.#settled()?.catch(() => {});
+        this.#ended('errored');
+      },
+      () => this.#state === 'disposed',
+    );
+    this.#abortDecode = decoded.destroy;
+    return decoded.iterator;
   }
-  #rawIterator(): AsyncIterableIterator<Uint8Array> {
+  #rawIterator(deferConsumed = false): AsyncIterableIterator<Uint8Array> {
     this.#claim();
     let ended = false;
     let pending = false;
@@ -185,7 +209,7 @@ export class OmreqResponse {
         if (chunk === null) {
           await this.#settled();
           ended = true;
-          this.#ended('consumed');
+          if (!deferConsumed) this.#ended('consumed');
           return { done: true, value: undefined };
         }
         return { done: false, value: chunk };
@@ -231,17 +255,19 @@ export class OmreqResponse {
     );
   }
   async bytes(options: { maxBytes?: number } = {}): Promise<Uint8Array> {
+    if (!options || typeof options !== 'object' || Array.isArray(options))
+      invalid('bytes options: expected an object');
     positive(options.maxBytes, 'maxBytes', false, Number.MAX_SAFE_INTEGER);
     const max = options.maxBytes ?? this.maxBuffered;
     this.#claim();
     const inline = this.#inline;
     if (inline !== undefined) {
       this.#inline = undefined;
+      await this.#settled();
       if (inline.byteLength > max) {
         this.#ended('errored');
         throw new OmreqError('ERR_RESOURCE_LIMIT', 'body', 'Buffered response byte limit exceeded');
       }
-      await this.#settled();
       return this.#decoded(inline, max);
     }
     let out: Buffer;
@@ -274,6 +300,8 @@ export class OmreqResponse {
   async text(
     options: { encoding?: string; fatal?: boolean; maxBytes?: number } = {},
   ): Promise<string> {
+    if (!options || typeof options !== 'object' || Array.isArray(options))
+      invalid('text options: expected an object');
     // Resolve the decoder before consuming the body: an unsupported encoding
     // must not leave the caller with a body that can no longer be read.
     let decoder: TextDecoder | undefined;
@@ -285,7 +313,7 @@ export class OmreqResponse {
         throw new OmreqError('ERR_DECODE', 'decode', 'Unsupported text encoding');
       }
     } else {
-      const label = /charset\s*=\s*["']?([^\s;"']+)/i.exec(
+      const label = /(?:^|;\s*)charset\s*=\s*["']?([^\s;"']+)/i.exec(
         this.headers.get('content-type') ?? '',
       )?.[1];
       // An unknown charset in the response falls back to UTF-8, like browsers.
@@ -300,9 +328,7 @@ export class OmreqResponse {
     }
   }
   async json(): Promise<unknown>;
-  async json<S extends StandardSchemaV1>(
-    schema: S,
-  ): Promise<NonNullable<S['~standard']['types']>['output']>;
+  async json<S extends StandardSchemaV1>(schema: S): Promise<StandardSchemaOutput<S>>;
   async json(schema?: StandardSchemaV1): Promise<unknown> {
     if (
       schema !== undefined &&
@@ -332,6 +358,7 @@ export class OmreqResponse {
           'ERR_SCHEMA_VALIDATION',
           'schema',
           'Response failed schema validation',
+          { cause: result.issues },
         );
       if (!('value' in result))
         throw new OmreqError('ERR_SCHEMA_VALIDATION', 'schema', 'Validator returned no output');
@@ -346,10 +373,9 @@ export class OmreqResponse {
   dispose(): Promise<void> {
     if (this.#disposed) return this.#disposed;
     this.#inline = undefined;
-    if (this.#state !== 'consumed' && this.#state !== 'errored') {
-      this.#state = 'disposed';
-      this.#operation?.cancel('ERR_BODY_DISPOSED');
-    }
+    if (this.#state !== 'consumed' && this.#state !== 'errored') this.#state = 'disposed';
+    this.#abortDecode?.();
+    if (this.#operation && !this.#operation.cleaned()) this.#operation.cancel('ERR_BODY_DISPOSED');
     this.#disposed = Promise.resolve(this.#settled()).then(() => this.onFinish());
     return this.#disposed;
   }

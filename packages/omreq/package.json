@@ -1,8 +1,8 @@
 {
   "name": "omreq",
   "version": "0.2.1",
-  "description": "The fastest HTTP client for Node.js and Bun with a real Chrome TLS fingerprint (JA3/JA4) and HTTP/2 fingerprint. Rust + BoringSSL, browser impersonation, proxies, cookies, streaming.",
-  "keywords": ["http-client", "tls-fingerprint", "browser-fingerprint", "ja3", "ja4", "ja3-fingerprint", "ja4-fingerprint", "http2-fingerprint", "tls-client", "curl-impersonate", "akamai", "impersonation", "browser-emulation", "chrome", "cloudflare", "cloudflare-bypass", "anti-bot", "anti-detection", "bot-detection", "tls", "http2", "fetch", "web-scraping", "scraping", "crawler", "proxy", "socks5", "typescript", "nodejs", "bun", "rust", "wreq", "boringssl", "tanstack-intent"],
+  "description": "The fastest HTTP client for Node.js and Bun with a real Chrome TLS (JA3/JA4), HTTP/2 and HTTP/3 (QUIC) fingerprint. Rust + BoringSSL, browser impersonation, proxies, cookies, streaming.",
+  "keywords": ["http-client", "tls-fingerprint", "browser-fingerprint", "ja3", "ja4", "ja3-fingerprint", "ja4-fingerprint", "http2-fingerprint", "http3", "quic", "tls-client", "curl-impersonate", "akamai", "impersonation", "browser-emulation", "chrome", "cloudflare", "cloudflare-bypass", "anti-bot", "anti-detection", "bot-detection", "tls", "http2", "fetch", "web-scraping", "scraping", "crawler", "proxy", "socks5", "typescript", "nodejs", "bun", "rust", "wreq", "boringssl", "tanstack-intent"],
   "license": "MIT",
   "homepage": "https://github.com/Deddyne/omreq#readme",
   "repository": { "type": "git", "url": "git+https://github.com/Deddyne/omreq.git", "directory": "packages/omreq" },

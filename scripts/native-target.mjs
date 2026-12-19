@@ -1,6 +1,5 @@
 // Supported native targets: npm package name and its folder under native/.
-// The loader in packages/omreq/src/native.ts keeps
-// the same mapping; tests/native-target.test.mjs checks they agree.
+// Keep this mapping in sync with packages/omreq/src/native.ts.
 export const TARGETS = Object.freeze({
   'darwin-arm64': {
     package: '@omreq/darwin-arm64',

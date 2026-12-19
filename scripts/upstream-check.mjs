@@ -54,8 +54,11 @@ for (const [name, config] of Object.entries(GIT_PINNED)) {
 }
 
 const updates = [...units.values()].map((unit) => {
-  const version = unit.crates[0].to;
-  const id = `${unit.key}-${version}`;
+  const unique = new Set(unit.crates.map((c) => c.to));
+  const id =
+    unique.size === 1
+      ? `${unit.key}-${unit.crates[0].to}`
+      : unit.crates.map((c) => `${c.name}-${c.to}`).join('+');
   return {
     id,
     key: unit.key,

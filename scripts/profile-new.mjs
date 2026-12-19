@@ -91,7 +91,7 @@ else delete http2.headersPriority;
 profile.transport.http1.headerOrder = pairs(h1.headers).map(([n]) => n);
 
 profile.provenance = {
-  source: `Headed Chrome ${version} on macOS ${profile.target.architecture}, en-US document navigation; TLS, HTTP/1 and HTTP/2 bytes verified against live capture`,
+  source: `Headed Chrome ${version} on macOS ${profile.target.architecture}, en-US document navigation; TLS, HTTP/1, HTTP/2 and HTTP/3 bytes verified against live capture`,
   date: new Date().toISOString().slice(0, 10),
 };
 parseProfile(JSON.stringify(profile));

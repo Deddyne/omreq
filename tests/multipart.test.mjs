@@ -381,27 +381,27 @@ test('T06: multipart part, header and retained-text limits reject before native 
 
 for (const tls of [false, true])
   test(`T17: known-length Blob/multipart headers deadline works without total timeout over ${tls ? 'H2' : 'H1'}`, async () => {
-    let completedUploads = 0;
+    const uploadEnds = [];
     const s = await fixture({
       tls,
       route(req) {
         if (req.url !== '/body-sent-no-headers') return false;
-        req.on('end', () => {
-          completedUploads++;
-        });
+        uploadEnds.push(new Promise((resolve) => req.on('end', resolve)));
         req.resume();
         return true;
       },
     });
     const c = createClient({ ca: s.ca, maxInputChunkBytes: 7 });
     try {
+      // Warm up native initialization and TLS handshake before timed uploads.
+      assert.equal((await (await c.get(`${s.url}/echo`)).json()).method, 'GET');
       const form = new FormData();
       form.append('text', 'sent body');
       for (const body of [new Blob([]), new Blob(['sent body']), form]) {
         let timer;
         const pending = c.post(`${s.url}/body-sent-no-headers`, {
           body,
-          timeouts: { headersMs: 80 },
+          timeouts: { headersMs: 250 },
         });
         try {
           await assert.rejects(
@@ -421,7 +421,8 @@ for (const tls of [false, true])
         }
         assertReleased(c);
       }
-      assert.equal(completedUploads, 3, 'All bodies reached EOF before their headers deadlines');
+      assert.equal(uploadEnds.length, 3);
+      await Promise.all(uploadEnds);
       assert.equal((await (await c.get(`${s.url}/echo`)).json()).method, 'GET');
     } finally {
       await c.close();

@@ -10,6 +10,9 @@ import { pathToFileURL } from 'node:url';
 import { nativePackage } from './native-package.mjs';
 
 const bridge = JSON.parse(await readFile(new URL('../bridge.json', import.meta.url), 'utf8'));
+const { version: packageVersion } = JSON.parse(
+  await readFile(new URL('../packages/omreq/package.json', import.meta.url), 'utf8'),
+);
 const require = createRequire(new URL('../packages/omreq/dist/index.js', import.meta.url));
 
 function isolated(stub) {
@@ -177,16 +180,16 @@ test('T19/T21: real Node workers reject native loading and exit without active t
 
 test('T21/T24: malformed native manifests produce structured mismatch errors in ESM/CJS', async () => {
   const base = {
-    version: '0.1.0',
+    version: packageVersion,
     bridgeAbi: bridge.abi,
     nodeApi: 8,
     engineBuildId: `omreq-engine-sha256:${'0'.repeat(64)}`,
     capabilities: [],
     bundledTrustStores: [],
-    transport: 'wreq/0.16.4',
+    transport: 'wreq/0.16.5',
     tls: 'btls/test',
     boringSslRevision: '0'.repeat(40),
-    stage: 'internal-prototype',
+    stage: 'release',
   };
   const stubs = [
     ['missing buildInfo', 'exports.notBuildInfo=()=>"{}";'],

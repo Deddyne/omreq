@@ -1,5 +1,6 @@
 import {
   createClient,
+  type ErrorPhase,
   type HttpVersion,
   type StandardSchemaV1,
 } from '../packages/omreq/dist/index.js';
@@ -33,6 +34,30 @@ async function checkPublicTypes() {
   const response = await client.get('https://example.invalid');
   const transformed: { id: number } = await response.json(schema);
   void transformed;
+  const exactOptionalSchema: {
+    readonly '~standard': {
+      readonly version: 1;
+      readonly vendor: string;
+      readonly validate: (v: unknown) => { readonly value: { ok: boolean } };
+      readonly types?: { readonly input: unknown; readonly output: { ok: boolean } } | undefined;
+    };
+  } = {
+    '~standard': { version: 1, vendor: 'zod-like', validate: () => ({ value: { ok: true } }) },
+  };
+  const exactResult: { ok: boolean } = await response.json(exactOptionalSchema);
+  void exactResult;
+  const noTypesSchema = {
+    '~standard': { version: 1 as const, vendor: 'minimal', validate: (v: unknown) => ({ value: v }) },
+  };
+  const noTypesResult = await response.json(noTypesSchema);
+  // Output falls back to unknown (not never) when `types` is omitted.
+  const isNotNever: unknown = noTypesResult;
+  void isNotNever;
+  // @ts-expect-error Output without `types` is unknown, not assignable to number.
+  const wrongNoTypes: number = noTypesResult;
+  void wrongNoTypes;
+  const phase: ErrorPhase = 'headers';
+  void phase;
   const redirected = await client.get('https://example.invalid', {
     redirect: 'manual',
     sensitiveHeaders: ['x-api-key'] as const,

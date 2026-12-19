@@ -33,7 +33,10 @@ for (const [id, bin, args] of commands) {
   const startedAt = new Date().toISOString();
   console.log(`Checking ${id}`);
   const result = await new Promise((resolve) => {
-    const p = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const p = spawn(bin, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      shell: process.platform === 'win32' && bin === 'pnpm',
+    });
     let log = '';
     const timer = setTimeout(
       () => {

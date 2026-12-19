@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -10,6 +18,9 @@ import { fixture } from '../fixtures/server.mjs';
 import { nativePackage } from './native-package.mjs';
 
 const entry = new URL('../packages/omreq/dist/index.mjs', import.meta.url).href;
+const { version: packageVersion } = JSON.parse(
+  readFileSync(new URL('../packages/omreq/package.json', import.meta.url), 'utf8'),
+);
 async function child(code, timeout = 4000, entryUrl = entry) {
   return await new Promise((resolve, reject) => {
     const proc = spawn(
@@ -91,9 +102,9 @@ test('T21: lazy missing/mismatched native errors in isolated packages', async ()
           kind === 'mismatch'
             ? 'exports.buildInfo=()=>JSON.stringify({version:"wrong",bridgeAbi:99,nodeApi:8});'
             : kind === 'old-bridge'
-              ? 'exports.buildInfo=()=>JSON.stringify({version:"0.1.0",bridgeAbi:1,nodeApi:8,capabilities:[],bundledTrustStores:[]});'
+              ? `exports.buildInfo=()=>JSON.stringify({version:${JSON.stringify(packageVersion)},bridgeAbi:1,nodeApi:8,capabilities:[],bundledTrustStores:[]});`
               : kind === 'previous-bridge'
-                ? 'exports.buildInfo=()=>JSON.stringify({version:"0.1.0",bridgeAbi:6,nodeApi:8,capabilities:[],bundledTrustStores:[]});'
+                ? `exports.buildInfo=()=>JSON.stringify({version:${JSON.stringify(packageVersion)},bridgeAbi:6,nodeApi:8,capabilities:[],bundledTrustStores:[]});`
                 : 'throw new Error("dlopen failure");',
         );
       }

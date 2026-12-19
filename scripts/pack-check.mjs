@@ -35,12 +35,18 @@ for (const dir of [...nativeDirs, 'packages/omreq']) {
   const original = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
   // pnpm names a scoped tarball without '@' and with '-' for '/'.
   const tarball = original.name.replace(/^@/, '').replace('/', '-');
-  const file = join(packagesDir, `${tarball}-${original.version}.tgz`);
+  const tgz = `${tarball}-${original.version}.tgz`;
+  const file = join(packagesDir, tgz);
   const data = readFileSync(file),
     manifest = JSON.parse(
-      execFileSync('tar', ['-xOf', file, 'package/package.json'], { encoding: 'utf8' }),
+      execFileSync('tar', ['-xOf', tgz, 'package/package.json'], {
+        cwd: packagesDir,
+        encoding: 'utf8',
+      }),
     );
-  const files = execFileSync('tar', ['-tzf', file], { encoding: 'utf8' }).trim().split('\n');
+  const files = execFileSync('tar', ['-tzf', tgz], { cwd: packagesDir, encoding: 'utf8' })
+    .trim()
+    .split(/\r?\n/);
   if (files.some((f) => /\.(pem|key)$|\/tests\/|\/fixtures\/|\.env|Cargo\.toml/.test(f)))
     throw Error('Unexpected tarball content');
   if (manifest.scripts?.install || manifest.scripts?.postinstall)

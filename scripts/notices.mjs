@@ -89,11 +89,11 @@ for (const name of ['ajv', 'jsonc-parser', 'fast-deep-equal']) {
   items.push(text);
 }
 const notices =
-  '# Third-party notices\n\nThis internal prototype contains and depends on third-party software. This inventory includes build and platform-specific Cargo dependencies conservatively. License expressions retain their upstream meaning; this file does not relicense upstream code. Regenerate using `node scripts/notices.mjs`.\n\n' +
+  '# Third-party notices\n\nomreq contains and depends on third-party software. This inventory includes build and platform-specific Cargo dependencies conservatively. License expressions retain their upstream meaning; this file does not relicense upstream code. Regenerate using `node scripts/notices.mjs`.\n\n' +
   items.join('\n');
 // Package copies (packages/omreq, native/*) are produced by `pnpm generate`.
 if (flags.has('--check')) {
-  const current = readFileSync('THIRD_PARTY_NOTICES.md', 'utf8');
+  const current = read('THIRD_PARTY_NOTICES.md');
   if (current !== notices) {
     const [a, b] = [current.split('\n'), notices.split('\n')];
     const line = a.findIndex((l, i) => l !== b[i]);

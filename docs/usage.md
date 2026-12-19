@@ -14,6 +14,7 @@ All examples are TypeScript (ESM). CommonJS works the same way through
 - [Errors](#errors)
 - [Proxies](#proxies)
 - [DNS overrides](#dns-overrides)
+- [HTTP/3](#http3)
 - [Limits and statistics](#limits-and-statistics)
 - [TLS and certificates](#tls-and-certificates)
 - [Profiles](#profiles)
@@ -113,7 +114,7 @@ const bytes = await res.bytes({ maxBytes: 10 * 1024 * 1024 });
 
 | Method | Result |
 | --- | --- |
-| `res.text()` | `string` (UTF-8) |
+| `res.text({ encoding, fatal, maxBytes })` | `string` (honours `Content-Type` `charset=`, falls back to UTF-8) |
 | `res.bytes({ maxBytes })` | `Uint8Array` |
 | `res.json()` | `unknown` |
 | `res.json(schema)` | the schema's output type |
@@ -302,14 +303,18 @@ try {
 | `ERR_TIMEOUT` | a timeout fired (`phase` says which stage) |
 | `ERR_ABORTED` | the request's `AbortSignal` fired |
 | `ERR_DNS`, `ERR_CONNECT`, `ERR_TLS` | name resolution, TCP or TLS failure |
+| `ERR_PROXY` | proxy connection, tunnel or authentication failure |
 | `ERR_HTTP_PROTOCOL` | malformed or reset HTTP exchange |
 | `ERR_QUEUE_FULL` | `maxQueuedOperations` reached |
 | `ERR_RESOURCE_LIMIT` | a byte or header limit was exceeded |
 | `ERR_REDIRECT_LIMIT`, `ERR_REDIRECT_DISALLOWED` | redirect policy |
 | `ERR_BODY_USED`, `ERR_BODY_DISPOSED` | the body already has an owner |
 | `ERR_BODY_NOT_REPLAYABLE` | a one-shot upload cannot follow a redirect |
-| `ERR_DECODE` | corrupt compressed body |
-| `ERR_JSON_PARSE`, `ERR_SCHEMA_VALIDATION` | `json()` / `json(schema)` failed |
+| `ERR_UPLOAD_SOURCE` | upload stream failed or produced invalid chunks |
+| `ERR_DECODE` | corrupt compressed body or text decoding failure |
+| `ERR_JSON_PARSE`, `ERR_SCHEMA_VALIDATION` | `json()` / `json(schema)` failed (`cause` holds schema `issues`) |
+| `ERR_INVALID_COOKIE` | malformed or oversized `Set-Cookie` input |
+| `ERR_PROFILE_INVALID`, `ERR_PROFILE_UNSUPPORTED`, `ERR_PROFILE_UNKNOWN` | profile validation, engine capability or lookup failure |
 | `ERR_CLIENT_CLOSED` | the client was closed |
 | `ERR_INVALID_ARGUMENT` | a bad option or input |
 

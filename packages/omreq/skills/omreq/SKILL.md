@@ -1,6 +1,6 @@
 ---
 name: omreq
-description: Make HTTP requests from Node.js or Bun that look like Google Chrome on the wire (TLS JA3/JA4, HTTP/2 Akamai fingerprint, header order) with the omreq library. Use when writing or fixing code that sends HTTP requests which fetch, undici, axios or got get blocked on (403, 429, Cloudflare/Akamai/DataDome challenge) while Chrome is not, when a task mentions TLS or JA3/JA4 fingerprints, browser impersonation, curl-impersonate or curl_cffi in Node.js, when migrating from wreq-js, node-wreq, impit, got-scraping, node-tls-client or CycleTLS, or when the project already depends on omreq.
+description: Make HTTP requests from Node.js or Bun that look like Google Chrome on the wire (TLS JA3/JA4, HTTP/2 Akamai fingerprint, HTTP/3 QUIC fingerprint, header order) with the omreq library. Use when writing or fixing code that sends HTTP requests which fetch, undici, axios or got get blocked on (403, 429, Cloudflare/Akamai/DataDome challenge) while Chrome is not, when a task mentions TLS, HTTP/2, HTTP/3/QUIC or JA3/JA4 fingerprints, browser impersonation, curl-impersonate or curl_cffi in Node.js, when migrating from wreq-js, node-wreq, impit, got-scraping, node-tls-client or CycleTLS, or when the project already depends on omreq.
 license: MIT
 metadata:
   library: omreq
@@ -9,7 +9,8 @@ metadata:
 # omreq
 
 omreq is an HTTP client for Node.js 22+ and Bun. Its TLS ClientHello, HTTP/2 connection
-settings and header order match a real Chrome (default profile: newest bundled Chrome).
+settings, HTTP/3 (QUIC) fingerprint and header order match a real Chrome (default profile:
+newest bundled Chrome).
 The engine is native (Rust + BoringSSL), prebuilt for macOS arm64, Linux x64 glibc and
 Windows x64.
 

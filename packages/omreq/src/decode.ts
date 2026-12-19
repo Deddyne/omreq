@@ -161,6 +161,10 @@ function decoder(coding: Coding): Transform {
       return zlib.createZstdDecompress(zstdOptions()) as unknown as Transform;
   }
 }
+export interface DecodeIteratorControl {
+  iterator: AsyncIterableIterator<Uint8Array>;
+  destroy(): void;
+}
 /**
  * Decodes a body iterator incrementally. The pipeline is built on the first
  * read; `limit` (maxResponseBytes) bounds the decoded total. Returning or
@@ -170,12 +174,15 @@ export function decodeIterator(
   raw: AsyncIterableIterator<Uint8Array>,
   codings: readonly Coding[],
   limit: number | null,
-  onError: () => void,
-): AsyncIterableIterator<Uint8Array> {
+  onComplete: () => void,
+  onError: () => Promise<void>,
+  isDisposed: () => boolean,
+): DecodeIteratorControl {
   let output: AsyncIterator<Buffer> | undefined;
   let last: Transform | undefined;
   let total = 0;
   let ended = false;
+  let returned = false;
   let pending = false;
   // An empty body with a Content-Encoding is empty, as in browsers; the
   // decoders would report it as truncated. Bytes are inspected as they pass.
@@ -184,6 +191,7 @@ export function decodeIterator(
     const source = Readable.from(
       (async function* () {
         for (;;) {
+          if (isDisposed()) return;
           const result = await raw.next();
           if (result.done) return;
           if (result.value.byteLength) sawBytes = true;
@@ -192,11 +200,6 @@ export function decodeIterator(
       })(),
       { objectMode: false, highWaterMark: 65536 },
     );
-    source.on('close', () => {
-      // Readable.from returns its own generator, not `raw`; dispose the body
-      // when the pipeline is torn down before EOF.
-      void raw.return?.();
-    });
     const stages: Transform[] = [];
     for (let i = codings.length - 1; i >= 0; i--) stages.push(decoder(codings[i] as Coding));
     last = stages.at(-1) as Transform;
@@ -207,7 +210,14 @@ export function decodeIterator(
     ended = true;
     last?.destroy();
   };
+  const disposedError = () =>
+    new OmreqError('ERR_BODY_DISPOSED', 'body', 'Response has been disposed');
   const next = async (): Promise<IteratorResult<Uint8Array>> => {
+    if (returned) return { done: true, value: undefined };
+    if (isDisposed()) {
+      finish();
+      throw disposedError();
+    }
     if (ended) return { done: true, value: undefined };
     if (pending) throw new OmreqError('ERR_BODY_USED', 'body', 'Only one body read may be pending');
     pending = true;
@@ -217,11 +227,14 @@ export function decodeIterator(
       try {
         result = await output.next();
       } catch (error) {
+        if (isDisposed()) throw disposedError();
         if (!sawBytes && !(error instanceof OmreqError)) result = { done: true, value: undefined };
         else throw error;
       }
+      if (isDisposed()) throw disposedError();
       if (result.done) {
         ended = true;
+        onComplete();
         return { done: true, value: undefined };
       }
       total += result.value.byteLength;
@@ -230,15 +243,16 @@ export function decodeIterator(
       return { done: false, value: result.value };
     } catch (error) {
       finish();
-      onError();
+      if (!isDisposed()) await onError();
       throw decodeFailure(error);
     } finally {
       pending = false;
     }
   };
-  return {
+  const iterator: AsyncIterableIterator<Uint8Array> = {
     next,
     return: async () => {
+      returned = true;
       finish();
       await raw.return?.();
       return { done: true, value: undefined };
@@ -247,4 +261,5 @@ export function decodeIterator(
       return this;
     },
   };
+  return { iterator, destroy: finish };
 }
