@@ -1,6 +1,6 @@
 --- a/src/client.rs
 +++ b/src/client.rs
-@@ -180,6 +180,7 @@
+@@ -180,6 +180,7 @@ struct Config {
      accept_encoding: AcceptEncoding,
      connect_timeout: Option<Duration>,
      connection_verbose: bool,
@@ -8,7 +8,7 @@
      pool_idle_timeout: Option<Duration>,
      pool_max_idle_per_host: usize,
      pool_max_size: Option<NonZeroUsize>,
-@@ -198,6 +199,7 @@
+@@ -198,6 +199,7 @@ struct Config {
      proxies: Vec<ProxyMatcher>,
      auto_sys_proxy: bool,
      retry_policy: retry::Policy,
@@ -16,7 +16,7 @@
      redirect_policy: redirect::Policy,
      referer: bool,
      timeout_options: TimeoutOptions,
-@@ -267,6 +269,7 @@
+@@ -267,6 +269,7 @@ impl Client {
                  accept_encoding: AcceptEncoding::default(),
                  connect_timeout: None,
                  connection_verbose: false,
@@ -24,7 +24,7 @@
                  pool_idle_timeout: Some(Duration::from_secs(90)),
                  pool_max_idle_per_host: usize::MAX,
                  pool_max_size: None,
-@@ -285,6 +288,7 @@
+@@ -285,6 +288,7 @@ impl Client {
                  proxies: Vec::new(),
                  auto_sys_proxy: true,
                  retry_policy: retry::Policy::default(),
@@ -32,7 +32,7 @@
                  redirect_policy: redirect::Policy::none(),
                  referer: true,
                  timeout_options: TimeoutOptions::default(),
-@@ -528,6 +532,7 @@
+@@ -528,6 +532,7 @@ impl ClientBuilder {
                  })
                  .with_http(|http| {
                      http.enforce_http(false);
@@ -40,7 +40,7 @@
                      http.set_keepalive(config.tcp_keepalive);
                      http.set_keepalive_interval(config.tcp_keepalive_interval);
                      http.set_keepalive_retries(config.tcp_keepalive_retries);
-@@ -581,6 +586,8 @@
+@@ -581,6 +586,8 @@ impl ClientBuilder {
                  .pool_timer(config.timer.clone())
                  .pool_idle_timeout(config.pool_idle_timeout)
                  .pool_max_idle_per_host(config.pool_max_idle_per_host)
@@ -49,7 +49,7 @@
                  .pool_max_size(config.pool_max_size)
                  .build(connector)
          };
-@@ -961,6 +968,12 @@
+@@ -961,6 +968,12 @@ impl ClientBuilder {
          self.config.retry_policy = policy;
          self
      }
@@ -62,7 +62,7 @@
  
      // Proxy options
  
-@@ -1046,6 +1059,12 @@
+@@ -1046,6 +1059,12 @@ impl ClientBuilder {
          self.config.connection_verbose = verbose;
          self
      }
@@ -77,7 +77,7 @@
  
 --- a/src/client/layer/client.rs
 +++ b/src/client/layer/client.rs
-@@ -69,6 +69,7 @@
+@@ -69,6 +69,7 @@ pub(crate) struct HttpClient<C, B> {
  #[derive(Clone, Copy)]
  struct Config {
      retry_canceled_requests: bool,
@@ -85,7 +85,7 @@
      set_host: bool,
      ver: Ver,
  }
-@@ -443,7 +444,14 @@
+@@ -443,7 +444,14 @@ where
                          });
                      // An execute error here isn't important, we're just trying
                      // to prevent a waste of a socket...
@@ -101,7 +101,7 @@
                  }
                  Ok(checked_out)
              }
-@@ -819,11 +827,20 @@
+@@ -819,11 +827,20 @@ pub struct Builder {
  // ===== impl Builder =====
  
  impl Builder {
@@ -124,7 +124,7 @@
              },
 --- a/src/conn.rs
 +++ b/src/conn.rs
-@@ -24,7 +24,7 @@
+@@ -24,7 +24,7 @@ use ::http::{Extensions, HeaderMap, HeaderValue};
  #[cfg(any(feature = "tokio-rt", feature = "compio-rt"))]
  use net::TcpConnector;
  use pin_project_lite::pin_project;
@@ -135,7 +135,7 @@
  use tower::{
 --- a/src/conn/connector.rs
 +++ b/src/conn/connector.rs
-@@ -481,7 +481,8 @@
+@@ -481,7 +481,8 @@ impl TransportConnector {
          }
      }
  
@@ -147,7 +147,7 @@
          // Determine if a proxy should be used for this request.
 --- a/src/conn/http.rs
 +++ b/src/conn/http.rs
-@@ -26,7 +26,7 @@
+@@ -26,7 +26,7 @@ static INVALID_NOT_HTTP: &str = "invalid URI, scheme is not http";
  static INVALID_MISSING_SCHEME: &str = "invalid URI, scheme is missing";
  static INVALID_MISSING_HOST: &str = "invalid URI, host is missing";
  
@@ -156,7 +156,7 @@
  type BoxConnecting<S> = Pin<Box<dyn Future<Output = ConnectResult<S>> + Send>>;
  
  /// A trait for configuring HTTP transport options on a [`Service<Uri>`] connector.
-@@ -166,6 +166,8 @@
+@@ -166,6 +166,8 @@ impl<R, S> HttpConnector<R, S> {
                  tcp_user_timeout: None,
                  tcp_keepalive: TcpKeepaliveOptions::default(),
                  socket_bind: SocketBindOptions::default(),
@@ -165,7 +165,7 @@
              }),
              resolver,
              connector,
-@@ -178,6 +180,12 @@
+@@ -178,6 +180,12 @@ impl<R, S> HttpConnector<R, S> {
          // clones.
          Arc::make_mut(&mut self.options)
      }
@@ -178,7 +178,7 @@
  }
  
  impl<R, S> HttpConnect for HttpConnector<R, S>
-@@ -349,7 +357,7 @@
+@@ -349,7 +357,7 @@ where
      S: TcpConnector,
      S::TcpStream: From<socket2::Socket>,
  {
@@ -187,7 +187,7 @@
      type Error = ConnectError;
      type Future = HttpConnecting<R, S>;
  
-@@ -360,6 +368,9 @@
+@@ -360,6 +368,9 @@ where
  
      fn call(&mut self, dst: Uri) -> Self::Future {
          let mut this = self.clone();
@@ -199,7 +199,7 @@
              let options = &this.options;
 --- a/src/conn/net/tcp.rs
 +++ b/src/conn/net/tcp.rs
-@@ -31,10 +31,12 @@
+@@ -31,10 +31,12 @@ use std::{
      pin::{Pin, pin},
      task::{Context, Poll},
      time::Duration,
@@ -212,7 +212,7 @@
  
  use crate::{
      conn::{Connection, net::SocketBindOptions},
-@@ -89,6 +91,8 @@
+@@ -89,6 +91,8 @@ struct ConnectingTcpRemote<S: TcpConnector> {
      addrs: dns::SocketAddrs,
      connect_timeout: Option<Duration>,
      connector: S,
@@ -221,7 +221,7 @@
  }
  
  /// Schedules staggered connection attempts for a resolved address list.
-@@ -110,7 +114,7 @@
+@@ -110,7 +114,7 @@ struct ConnectingTcpState<S: TcpConnector> {
  struct ConnectingTcpAttempt<S: TcpConnector> {
      addr: SocketAddr,
      order: usize,
@@ -230,7 +230,7 @@
  }
  
  /// An event that advances the address race.
-@@ -125,6 +129,7 @@
+@@ -125,6 +129,7 @@ where
      S::TcpStream: From<socket2::Socket>,
  {
      pub(crate) fn new(remote_addrs: dns::SocketAddrs, config: &TcpOptions, connector: S) -> Self {
@@ -238,7 +238,7 @@
          if let Some(fallback_timeout) = config.happy_eyeballs_timeout {
              let (preferred_addrs, fallback_addrs) = remote_addrs.split_by_preference(
                  config.socket_bind.ipv4_address,
-@@ -136,6 +141,7 @@
+@@ -136,6 +141,7 @@ where
                          preferred_addrs,
                          config.connect_timeout,
                          connector,
@@ -246,7 +246,7 @@
                      ),
                      fallback: None,
                  };
-@@ -146,6 +152,7 @@
+@@ -146,6 +152,7 @@ where
                      preferred_addrs,
                      config.connect_timeout,
                      connector.clone(),
@@ -254,7 +254,7 @@
                  ),
                  fallback: Some(ConnectingTcpFallback {
                      delay: connector.sleep(fallback_timeout),
-@@ -153,6 +160,7 @@
+@@ -153,6 +160,7 @@ where
                          fallback_addrs,
                          config.connect_timeout,
                          connector,
@@ -262,7 +262,7 @@
                      ),
                  }),
              }
-@@ -162,6 +170,7 @@
+@@ -162,6 +170,7 @@ where
                      remote_addrs,
                      config.connect_timeout,
                      connector,
@@ -270,7 +270,7 @@
                  ),
                  fallback: None,
              }
-@@ -169,7 +178,7 @@
+@@ -169,7 +178,7 @@ where
      }
  
      /// Connects through the sequential fast path or the staggered address race.
@@ -279,7 +279,7 @@
          if self.fallback.is_none()
              && (config.happy_eyeballs_timeout.is_none() || self.preferred.addrs.len() <= 1)
          {
-@@ -186,11 +195,17 @@
+@@ -186,11 +195,17 @@ impl<S: TcpConnector> ConnectingTcpRemote<S>
  where
      S::TcpStream: From<socket2::Socket>,
  {
@@ -298,7 +298,7 @@
          }
      }
  
-@@ -198,14 +213,14 @@
+@@ -198,14 +213,14 @@ where
      fn connect_next(
          &mut self,
          config: &TcpOptions,
@@ -316,7 +316,7 @@
          let timeout = self
              .connect_timeout
              .map(|duration| self.connector.sleep(duration));
-@@ -213,12 +228,12 @@
+@@ -213,12 +228,12 @@ where
      }
  
      /// Tries addresses in resolver order until one connects.
@@ -331,7 +331,7 @@
                  Err(error) => Err(error),
              };
  
-@@ -336,7 +351,7 @@
+@@ -336,7 +351,7 @@ where
      }
  
      /// Polls every active attempt and reports failure only when none remain.
@@ -340,7 +340,7 @@
          let mut index = 0;
          let mut failed = false;
          while let Some(attempt) = self.attempts.get_mut(index) {
-@@ -354,7 +369,7 @@
+@@ -354,7 +369,7 @@ where
                              return Poll::Ready(TcpEvent::Connected(connection));
                          }
                          Err(error) => {
@@ -349,7 +349,7 @@
                              trace!("connect error for {}: {:?}", addr, error);
                              self.record_error(order, error);
                              failed = true;
-@@ -392,7 +407,7 @@
+@@ -392,7 +407,7 @@ where
      }
  
      /// Runs the complete address race under one shared deadline.
@@ -358,7 +358,7 @@
          // One deadline covers the complete address race. Dividing it by the
          // number of resolved addresses can make every attempt unusably short.
          let timeout = self
-@@ -403,7 +418,7 @@
+@@ -403,7 +418,7 @@ where
      }
  
      /// Drives staggered attempts until one connects or all addresses are exhausted.
@@ -367,7 +367,7 @@
          loop {
              if self.attempts.is_empty() && !self.launch_next(config) {
                  return Err(self.take_error());
-@@ -492,6 +507,37 @@
+@@ -492,6 +507,37 @@ fn connect<S: TcpConnector>(
      addr: &SocketAddr,
      config: &TcpOptions,
      connector: &S,
@@ -405,7 +405,7 @@
  ) -> Result<S::Future, ConnectError>
  where
      S::TcpStream: From<socket2::Socket>,
-@@ -699,6 +745,8 @@
+@@ -699,6 +745,8 @@ impl StdError for ConnectError {
  
  #[derive(Clone)]
  pub(crate) struct TcpOptions {
@@ -414,7 +414,7 @@
      pub enforce_http: bool,
      pub connect_timeout: Option<Duration>,
      pub happy_eyeballs_timeout: Option<Duration>,
-@@ -889,6 +937,8 @@
+@@ -889,6 +937,8 @@ mod tests {
          connect_timeout: Option<Duration>,
      ) -> TcpOptions {
          TcpOptions {
@@ -423,16 +423,14 @@
              enforce_http: false,
              connect_timeout,
              happy_eyeballs_timeout,
-@@ -910,9 +960,85 @@
- 
-     fn ipv6(last: u16) -> SocketAddr {
+@@ -912,6 +962,82 @@ mod tests {
          (Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, last), 443).into()
-+    }
-+
+     }
+ 
 +    struct SemaphoreObserver {
 +        semaphore: Arc<::tokio::sync::Semaphore>,
 +        reservations: Arc<std::sync::atomic::AtomicUsize>,
-     }
++    }
 +    struct SemaphoreLease(::tokio::sync::OwnedSemaphorePermit);
 +    impl crate::socket::SocketLease for SemaphoreLease {
 +        fn established(&self) { let _ = &self.0; }
@@ -455,8 +453,8 @@
 +        options.connection_origin = Some("https://controlled.test/".parse().unwrap());
 +        (semaphore, reservations)
 +    }
- 
-     #[::tokio::test(start_paused = true)]
++
++    #[::tokio::test(start_paused = true)]
 +    async fn observer_reserves_once_per_logical_connect_before_socket_creation_and_releases_on_timeout() {
 +        let mut options = tcp_options(Some(Duration::from_millis(10)), Some(Duration::from_millis(200)));
 +        let (semaphore, reservations) = observed(2, &mut options);
@@ -505,13 +503,12 @@
 +        assert_eq!(semaphore.available_permits(), 1);
 +    }
 +
-+    #[::tokio::test(start_paused = true)]
+     #[::tokio::test(start_paused = true)]
      async fn races_resolved_addresses_in_order_with_a_bounded_set() {
          let result =
-             connect_with_timeout(std::future::ready(Ok(())), Some(std::future::ready(()))).await;
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -319,6 +319,7 @@
+@@ -321,6 +321,7 @@ pub mod dns;
  pub mod header;
  pub mod redirect;
  pub mod retry;
@@ -519,7 +516,7 @@
  pub mod tls;
  
  #[cfg(feature = "multipart")]
---- a/src/socket.rs
+--- /dev/null
 +++ b/src/socket.rs
 @@ -0,0 +1,307 @@
 +//! Optional native TCP lifetime hooks. No hook is installed by default.
@@ -831,7 +828,7 @@
 +}
 --- a/src/tls.rs
 +++ b/src/tls.rs
-@@ -205,6 +205,13 @@
+@@ -205,6 +205,13 @@ pub struct TlsOptions {
      /// **Default:** `None` (implementation default)
      pub grease_enabled: Option<bool>,
  
@@ -845,7 +842,7 @@
      /// Enables OCSP stapling for the connection.
      ///
      /// **Default:** `false`
-@@ -558,6 +565,8 @@
+@@ -558,6 +565,8 @@ impl Default for TlsOptions {
              enable_ech_grease: false,
              permute_extensions: None,
              grease_enabled: None,
@@ -856,7 +853,7 @@
              record_size_limit: None,
 --- a/src/tls/conn.rs
 +++ b/src/tls/conn.rs
-@@ -17,7 +17,7 @@
+@@ -17,7 +17,7 @@ use std::{
  use btls::{
      error::ErrorStack,
      ex_data::Index,
@@ -865,7 +862,7 @@
  };
  use ext::SslConnectorBuilderExt;
  use http::{Uri, Version};
-@@ -52,7 +52,6 @@
+@@ -52,7 +52,6 @@ pub struct HandshakeSettings {
      alps_protocols: Option<Cow<'static, [AlpsProtocol]>>,
      alps_use_new_codepoint: bool,
      key_shares: Option<Cow<'static, [KeyShare]>>,
@@ -873,7 +870,7 @@
  }
  
  /// A Connector using BoringSSL to support `http` and `https` schemes.
-@@ -146,12 +145,6 @@
+@@ -146,12 +145,6 @@ impl TlsConnector {
          // Set ECH grease
          cfg.set_enable_ech_grease(self.settings.enable_ech_grease);
  
@@ -886,7 +883,7 @@
          // Set ALPN protocols
          if let Some(version) = descriptor.version() {
              match version {
-@@ -179,7 +172,7 @@
+@@ -179,7 +172,7 @@ impl TlsConnector {
          // Set ALPS protos
          if let Some(ref alps_values) = self.settings.alps_protocols {
              for alps in alps_values.iter() {
@@ -895,7 +892,7 @@
              }
  
              // By default, the new endpoint is used.
-@@ -338,6 +331,12 @@
+@@ -338,6 +331,12 @@ impl TlsConnectorBuilder {
              .set_cert_verification(self.cert_verification)
              .set_cert_compressors(opts.certificate_compressors.as_deref())?;
  
@@ -908,7 +905,7 @@
          // Set minimum TLS version
          set_option_inner_try!(min_tls_version, connector, set_min_proto_version);
  
-@@ -394,16 +393,30 @@
+@@ -394,16 +393,30 @@ impl TlsConnectorBuilder {
          // Set TLS signature algorithms list
          set_option_ref_try!(opts, sigalgs_list, connector, set_sigalgs_list);
  
@@ -949,7 +946,7 @@
  
          // Set TLS delegated credentials
          set_option_ref_try!(
-@@ -416,9 +429,6 @@
+@@ -416,9 +429,6 @@ impl TlsConnectorBuilder {
          // Set TLS record size limit
          set_option!(opts, record_size_limit, connector, set_record_size_limit);
  
@@ -959,7 +956,7 @@
          // Set TLS extension permutation
          if let Some(ref extension_permutation) = opts.extension_permutation {
              connector
-@@ -444,7 +454,6 @@
+@@ -444,7 +454,6 @@ impl TlsConnectorBuilder {
              alps_use_new_codepoint: opts.alps_use_new_codepoint,
              enable_ech_grease: opts.enable_ech_grease,
              key_shares: opts.key_shares.clone(),
@@ -969,7 +966,7 @@
          // If the session cache is disabled, we don't need to set up any callbacks.
 --- a/src/util.rs
 +++ b/src/util.rs
-@@ -36,6 +36,7 @@
+@@ -36,6 +36,7 @@ where
      header
  }
  

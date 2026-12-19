@@ -976,6 +976,12 @@ impl CoreClient {
                 let tasks = self.inner.drained.notified();
                 let buffers = self.inner.buffered.drained();
                 let sockets = self.inner.connections.drained();
+                let h3_drained = async {
+                    match &self.inner.http3 {
+                        Some(h3) => h3.drained().await,
+                        None => std::future::pending().await,
+                    }
+                };
                 tokio::pin!(tasks, buffers, sockets);
                 tasks.as_mut().enable();
                 buffers.as_mut().enable();
@@ -983,13 +989,18 @@ impl CoreClient {
                 if self.inner.counters.tasks.load(Ordering::SeqCst) == 0
                     && self.inner.buffered.used() == 0
                     && self.inner.connections.is_empty()
+                    && self
+                        .inner
+                        .http3
+                        .as_ref()
+                        .is_none_or(|h3| h3.active_handshakes() == 0)
                 {
                     break;
                 }
                 // Queued socket reservations release capacity without a
                 // record; a short tick covers them.
                 tokio::select! {
-                    _ = tasks => {}, _ = buffers => {}, _ = sockets => {},
+                    _ = tasks => {}, _ = buffers => {}, _ = sockets => {}, _ = h3_drained => {},
                     _ = tokio::time::sleep(Duration::from_millis(5)) => {}
                 }
             }
@@ -1397,7 +1408,7 @@ impl Operation {
                     })
                 })
             };
-            let (raw, progress) = if streaming {
+            let (raw_req, mut progress) = if streaming {
                 let (body, hop) =
                     self.start_upload_hop(redirects.len() as u32 + 1, config.body_length)?;
                 (build(Some(body))?, Some(hop.progress.clone()))
@@ -1410,29 +1421,33 @@ impl Operation {
             } else {
                 (build(None)?, None)
             };
-            let deadline =
-                send_deadline(progress.clone(), config.headers_ms, config.upload_idle_ms);
-            let send = async {
-                let mut raw = raw;
-                // HTTP/3 when the origin offers it; the QUIC handshake counts toward the
-                // headers deadline like a TCP connect.
-                if let Some(h3) = &owner.http3 {
+            let mut raw = Some(raw_req);
+            // HTTP/3 when the origin offers it; the QUIC handshake counts toward the
+            // headers deadline like a TCP connect. On fallback after an unprocessed
+            // HTTP/3 attempt, rebuild both the replay body and a fresh `SendProgress`
+            // so TCP upload/headers timers start cleanly.
+            let mut h3_response = None;
+            if let Some(h3) = &owner.http3 {
+                let h3_deadline =
+                    send_deadline(progress.clone(), config.headers_ms, config.upload_idle_ms);
+                let h3_send = async {
                     for attempt in 1..=2 {
                         let Some(connection) = h3.connection(&current).await? else {
-                            break;
+                            return Ok(None);
                         };
+                        let request = raw.take().expect("HTTP/3 request");
                         match h3
-                            .send(&connection, raw, |headers| policy.order_h2(headers))
+                            .send(&connection, request, |headers| policy.order_h2(headers))
                             .await
                         {
-                            Ok(response) => return Ok(response),
+                            Ok(response) => return Ok(Some(response)),
                             // The connection was going away before the request went out: it
                             // is sent once more on a new connection, then over TCP.
                             Err(crate::h3::SendError::NotSent(error, request)) => {
                                 if attempt == 2 && !h3.falls_back() {
                                     return Err(error);
                                 }
-                                raw = *request;
+                                raw = Some(*request);
                             }
                             // Like Chromium, a request the server did not process goes over
                             // TCP and HTTP/3 to the origin is marked broken for a while.
@@ -1442,22 +1457,47 @@ impl Operation {
                                     && !owner.closed.load(Ordering::SeqCst) =>
                             {
                                 h3.mark_broken(&current);
-                                raw = build(progress.as_ref().and_then(replay))?;
-                                break;
+                                if replay_body.is_some() {
+                                    let fresh = SendProgress::new();
+                                    if replay_body.as_ref().is_some_and(Bytes::is_empty) {
+                                        fresh.done.cancel();
+                                    }
+                                    raw = Some(build(replay(&fresh))?);
+                                    progress = Some(fresh);
+                                } else {
+                                    raw = Some(build(None)?);
+                                }
+                                return Ok(None);
                             }
                             Err(failure) => return Err(failure.into_error()),
                         }
                     }
+                    Ok(None)
+                };
+                h3_response = tokio::select! { biased;
+                    _ = self.token.cancelled() => return Err(self.error()),
+                    phase = h3_deadline => return Err(self.timeout(phase)),
+                    r = h3_send => r?
+                };
+            }
+            let response = match h3_response {
+                Some(response) => response,
+                None => {
+                    let deadline =
+                        send_deadline(progress.clone(), config.headers_ms, config.upload_idle_ms);
+                    let request = raw.take().expect("TCP fallback request");
+                    let tcp_send = async {
+                        transport
+                            .execute(wreq::Request::from(request))
+                            .await
+                            .map_err(Error::from)
+                    };
+                    tokio::select! { biased;
+                        _ = self.token.cancelled() => return Err(self.error()),
+                        phase = deadline => return Err(self.timeout(phase)),
+                        r = tcp_send => r?
+                    }
                 }
-                transport
-                    .execute(wreq::Request::from(raw))
-                    .await
-                    .map_err(Error::from)
-            };
-            let response = tokio::select! { biased;
-                _ = self.token.cancelled() => return Err(self.error()),
-                phase = deadline => return Err(self.timeout(phase)),
-                r = send => r?
             };
             if let Some(h3) = &owner.http3 {
                 h3.observe(&current, response.headers());
@@ -2136,9 +2176,11 @@ impl Operation {
         let budget = owner.buffered.lease();
         let expected = download
             .length
-            .map_or(0, |n| n.saturating_sub(download.received) as usize)
-            + download.pending.len();
-        let mut out = Vec::with_capacity(expected.min(max));
+            .map_or(0usize, |n| {
+                usize::try_from(n.saturating_sub(download.received)).unwrap_or(usize::MAX)
+            })
+            .saturating_add(download.pending.len());
+        let mut out = Vec::with_capacity(expected.min(max).min(CHUNK_BYTES));
         loop {
             if !download.pending.is_empty() {
                 let pending = std::mem::take(&mut download.pending);

@@ -21,9 +21,9 @@ writeFileSync(
 );
 const configuration = [
   'patch.crates-io.btls.git="https://github.com/0x676e67/btls"',
-  'patch.crates-io.btls.rev="3c1dd080ba617d78c63cd09285d2ce31abcdcbf9"',
+  'patch.crates-io.btls.rev="7c07fbab70c6e9cb6dcae08c4311d2a72119f9b1"',
   'patch.crates-io.btls-sys.git="https://github.com/0x676e67/btls"',
-  'patch.crates-io.btls-sys.rev="3c1dd080ba617d78c63cd09285d2ce31abcdcbf9"',
+  'patch.crates-io.btls-sys.rev="7c07fbab70c6e9cb6dcae08c4311d2a72119f9b1"',
   `patch.crates-io.wreq-proto.path=${JSON.stringify(resolve('vendor/wreq-proto'))}`,
   `patch.crates-io.http2.path=${JSON.stringify(resolve('vendor/http2'))}`,
 ].flatMap((c) => ['--config', c]);

@@ -239,7 +239,7 @@ function resolveMap(value: ClientOptions['resolve']): Record<string, string[]> {
   if (value === undefined) return {};
   if (typeof value !== 'object' || value === null || Array.isArray(value))
     invalid('resolve: expected an object of host names to IP addresses');
-  const out: Record<string, string[]> = {};
+  const out: Record<string, string[]> = Object.create(null) as Record<string, string[]>;
   const entries = Object.entries(value);
   if (entries.length > 1024) invalid('resolve: at most 1024 hosts');
   for (const [name, addrs] of entries) {
@@ -300,8 +300,10 @@ function noProxyList(value: unknown, path: string): string | null {
   return list.length ? list.join(',') : null;
 }
 function env(name: string): string | undefined {
-  const value = process.env[name] ?? process.env[name.toLowerCase()];
-  return value?.trim() ? value : undefined;
+  const upper = process.env[name];
+  if (upper?.trim()) return upper;
+  const lower = process.env[name.toLowerCase()];
+  return lower?.trim() ? lower : undefined;
 }
 /** Resolves the proxy option into ordered native routes. */
 export function proxyRoutes(option: ClientOptions['proxy']): ProxyRoute[] {
@@ -365,13 +367,16 @@ function checkSetCookie(value: string): void {
  * multipart content-type gets this operation's boundary.
  */
 function contentType(headers: Pair[], overrides: readonly string[], prepared: PreparedBody): void {
-  const index = headers.findIndex(([n]) => n === 'content-type');
-  if (index === -1) {
+  const matches: number[] = [];
+  for (let i = 0; i < headers.length; i++) if (headers[i]?.[0] === 'content-type') matches.push(i);
+  if (!matches.length) {
     if (!overrides.includes('content-type'))
       headers.push(['content-type', prepared.contentType as string]);
     return;
   }
   if (prepared.boundary === undefined) return;
+  if (matches.length > 1) invalid('content-type: a FormData body allows at most one content-type');
+  const index = matches[0] as number;
   const [type = '', ...params] = (headers[index] as Pair)[1].split(';');
   if (!/^multipart\/[!#$%&'*+.^_`|~0-9A-Za-z-]+$/i.test(type.trim()))
     invalid('content-type: a FormData body requires a multipart media type');
@@ -429,9 +434,11 @@ function normalizedUrl(
   base?: string,
   params?: RequestOptions['searchParams'],
 ): string {
+  if (!(typeof input === 'string' || input instanceof URL))
+    invalid('Expected an absolute HTTP(S) URL or a relative URL with baseUrl');
   let url: URL;
   try {
-    url = new URL(String(input), base);
+    url = new URL(input instanceof URL ? input.href : input, base);
   } catch {
     invalid('Expected an absolute HTTP(S) URL or a relative URL with baseUrl');
   }
@@ -453,7 +460,7 @@ function normalizedUrl(
       const replaced = new Set(pairs.map(([key]) => key));
       const raw = url.search.slice(1);
       const kept = (raw ? raw.split('&') : []).filter((segment) => {
-        const [first] = new URLSearchParams(segment);
+        const [first] = new URLSearchParams(`&${segment}`);
         return !first || !replaced.has(first[0]);
       });
       kept.push(new URLSearchParams(pairs as [string, string][]).toString());
@@ -676,8 +683,12 @@ export class OmreqClient {
     keys(options, requestKeys, 'request');
     const signal = options.signal;
     if (
-      signal &&
-      (typeof signal.addEventListener !== 'function' || typeof signal.aborted !== 'boolean')
+      signal !== undefined &&
+      (!signal ||
+        typeof signal !== 'object' ||
+        typeof signal.addEventListener !== 'function' ||
+        typeof signal.removeEventListener !== 'function' ||
+        typeof signal.aborted !== 'boolean')
     )
       invalid('signal: expected an AbortSignal');
     if (signal?.aborted)
@@ -772,6 +783,8 @@ export class OmreqClient {
         1
       )
         invalid('body, json and form are mutually exclusive');
+      if ((method === 'GET' || method === 'HEAD') && source !== undefined)
+        invalid(`${method} cannot have a body`);
       let prepared: PreparedBody;
       if (source === undefined) prepared = NO_BODY;
       else if (source === 'json') {
@@ -823,8 +836,6 @@ export class OmreqClient {
           Math.min(this.#options.maxInputChunkBytes ?? 1048576, 65536),
         );
       }
-      if ((method === 'GET' || method === 'HEAD') && source !== undefined)
-        invalid(`${method} cannot have a body`);
       retained = prepared.retainedBytes ?? prepared.bytes?.length ?? 0;
       if (retained + this.#retained > (this.#options.maxRetainedRequestBodyBytes ?? 67108864)) {
         retained = 0;
@@ -911,7 +922,10 @@ export class OmreqClient {
       // A blocked JS thread can delay the timer callback. Check monotonic time
       // before native work even if initialization won that Promise race.
       if (admittedAt >= initDeadline) throw expired();
-      if (signal?.aborted) onAbort?.();
+      if (signal?.aborted)
+        throw new OmreqError('ERR_ABORTED', 'queue', 'Request was aborted', {
+          cause: signal.reason,
+        });
       const streaming = !!(prepared.source || prepared.replay);
       id = ++this.#nextId;
       // Opening registers admission synchronously, in invocation order; the
@@ -927,13 +941,19 @@ export class OmreqClient {
           streaming,
           replayable: !!prepared.replay,
           bodyLength: prepared.contentLength,
-          queueMs: Math.ceil(queueDeadline - admittedAt),
+          queueMs: Math.min(timers.queueMs, Math.max(1, Math.ceil(queueDeadline - admittedAt))),
           hopQueueMs: timers.queueMs,
           headersMs: timers.headersMs,
           uploadIdleMs: timers.uploadIdleMs,
           bodyIdleMs: timers.bodyIdleMs,
           consumerIdleMs: timers.consumerIdleMs,
-          totalMs: totalDeadline === null ? null : Math.ceil(totalDeadline - admittedAt),
+          totalMs:
+            totalDeadline === null
+              ? null
+              : Math.min(
+                  timers.totalMs as number,
+                  Math.max(1, Math.ceil(totalDeadline - admittedAt)),
+                ),
           redirect: redirect.redirect,
           maxRedirects: redirect.maxRedirects,
           allowInsecureRedirects: redirect.allowInsecureRedirects,
@@ -942,6 +962,7 @@ export class OmreqClient {
         }),
         prepared.bytes,
       );
+      void executing.catch(() => {});
       opened = true;
       this.#live++;
       if (signal?.aborted) {
@@ -1033,6 +1054,14 @@ export class OmreqClient {
     url: string | URL,
     options: Omit<RequestOptions, 'method'> = {},
   ): Promise<OmreqResponse> {
+    if (!options || typeof options !== 'object' || Array.isArray(options))
+      return Promise.reject(
+        new OmreqError(
+          'ERR_INVALID_ARGUMENT',
+          'configuration',
+          'request options: expected an object',
+        ),
+      );
     if ('method' in options)
       return Promise.reject(
         new OmreqError(
@@ -1135,7 +1164,7 @@ export class OmreqClient {
       engineBuildId: this.#profileCheck?.engineBuildId ?? null,
       verification: isBundledProfile(this.#profile) ? 'bundled-verified' : 'custom-unverified',
       trustStore: this.#options.trustStore ?? 'bundled',
-      stage: 'internal-prototype',
+      stage: 'release',
     });
   }
   getStats(): ClientStats {

@@ -1,7 +1,7 @@
 import type { Node as JsonNode, ParseError } from 'jsonc-parser';
 import { BUNDLED_ALIASES, type BundledProfileName } from './bundled-names.js';
 import bundledProfiles from './bundled-profiles.json';
-import { OmreqError } from './errors.js';
+import { nativeError, OmreqError } from './errors.js';
 import { MAX_HEADER_BYTES, MAX_HEADER_PAIRS, PROFILE_FORBIDDEN_HEADERS } from './headers.js';
 import { loadNative, type ProfileCheck } from './native.js';
 import type { ProfileInputV1 } from './profile-types.js';
@@ -43,7 +43,10 @@ function snapshot(
     if (value.length > 262144) bad(path, 'string too long');
     return value;
   }
-  if (typeof value === 'number' && Number.isFinite(value)) return Object.is(value, -0) ? 0 : value;
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    if (Math.abs(value) > Number.MAX_SAFE_INTEGER) bad(path, 'number exceeds safe integer range');
+    return Object.is(value, -0) ? 0 : value;
+  }
   if (typeof value !== 'object' || !value) bad(path, 'expected JSON data');
   if (state.seen.has(value)) bad(path, 'cyclic object');
   const proto = Object.getPrototypeOf(value);
@@ -86,6 +89,20 @@ export function defineProfile(input: unknown): ProfileV1 {
   const tls = p.transport.tls;
   if ((tls?.minVersion ?? '1.2') > (tls?.maxVersion ?? '1.3'))
     bad('/transport/tls', 'minimum TLS version exceeds maximum');
+  if (tls?.cipherSuites) {
+    const isTls13 = (name: string) =>
+      name === 'TLS_AES_128_GCM_SHA256' ||
+      name === 'TLS_AES_256_GCM_SHA384' ||
+      name === 'TLS_CHACHA20_POLY1305_SHA256';
+    const has12 = tls.cipherSuites.some((suite) => !isTls13(suite));
+    const has13 = tls.cipherSuites.some(isTls13);
+    if (!has12) bad('/transport/tls/cipherSuites', 'at least one TLS 1.2 cipher suite is required');
+    if ((tls.minVersion ?? '1.2') === '1.3' && !has13)
+      bad(
+        '/transport/tls/cipherSuites',
+        'only TLS 1.3 is enabled but no TLS 1.3 cipher suite is listed',
+      );
+  }
   const version = p.transport.httpVersion ?? 'auto';
   const alpn =
     tls?.alpn ?? (version === '1.1' ? ['http/1.1'] : version === '2' ? ['h2'] : ['h2', 'http/1.1']);
@@ -182,11 +199,16 @@ export function parseProfile(text: string): ProfileV1 {
     bad('/', 'expected JSON text up to 256 KiB');
   jsonc ??= require('jsonc-parser') as typeof import('jsonc-parser');
   const errors: ParseError[] = [];
-  const tree = jsonc.parseTree(text, errors, {
-    disallowComments: true,
-    allowTrailingComma: false,
-    allowEmptyContent: false,
-  });
+  let tree: JsonNode | undefined;
+  try {
+    tree = jsonc.parseTree(text, errors, {
+      disallowComments: true,
+      allowTrailingComma: false,
+      allowEmptyContent: false,
+    });
+  } catch {
+    bad('/', 'profile too deep or invalid JSON');
+  }
   if (errors.length || !tree) bad('/', `invalid JSON at offset ${errors[0]?.offset ?? 0}`);
   duplicates(tree);
   return defineProfile(jsonc.getNodeValue(tree));
@@ -254,6 +276,12 @@ export function listProfiles() {
 }
 export async function checkProfile(input: ProfileV1 | ProfileInputV1): Promise<ProfileCheck> {
   const p = defineProfile(input);
-  const report = JSON.parse(loadNative().checkProfile(serializeProfile(p))) as ProfileCheck;
+  let raw: string;
+  try {
+    raw = loadNative().checkProfile(serializeProfile(p));
+  } catch (error) {
+    throw nativeError(error);
+  }
+  const report = JSON.parse(raw) as ProfileCheck;
   return isBundledProfile(p) ? { ...report, verification: 'bundled-verified' } : report;
 }

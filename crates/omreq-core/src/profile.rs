@@ -262,10 +262,10 @@ impl Profile {
         }
         required.sort();
         required.dedup();
-        let digest = format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&effective).expect("JSON config"))
-        );
+        let digest: String = Sha256::digest(serde_json::to_vec(&effective).expect("JSON config"))
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         Ok(Self {
             id: p["id"].as_str().expect("schema checked").into(),
             effective,

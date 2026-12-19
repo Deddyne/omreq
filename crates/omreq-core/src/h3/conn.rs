@@ -6,7 +6,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll, ready},
     time::Duration,
@@ -29,6 +29,7 @@ const H3_STREAM_CREATION_ERROR: u32 = 0x103;
 const H3_CLOSED_CRITICAL_STREAM: u32 = 0x104;
 const H3_FRAME_UNEXPECTED: u32 = 0x105;
 const H3_FRAME_ERROR: u32 = 0x106;
+const H3_ID_ERROR: u32 = 0x108;
 const H3_SETTINGS_ERROR: u32 = 0x109;
 const H3_MISSING_SETTINGS: u32 = 0x10a;
 const H3_REQUEST_REJECTED: u64 = 0x10b;
@@ -36,6 +37,11 @@ const H3_REQUEST_CANCELLED: u32 = 0x10c;
 const H3_MESSAGE_ERROR: u32 = 0x10e;
 const QPACK_DECOMPRESSION_FAILED: u32 = 0x200;
 const QPACK_ENCODER_STREAM_ERROR: u32 = 0x201;
+
+/// Hard local cap on decoded HTTP/3 field section size (aligned with HTTP/2).
+const MAX_HEADER_SECTION_BYTES: u64 = 262_144;
+/// Hard local cap on a raw encoded HEADERS / trailer frame length.
+const MAX_HEADER_FRAME_BYTES: u64 = 524_288;
 
 const FRAME_DATA: u64 = 0x00;
 const FRAME_HEADERS: u64 = 0x01;
@@ -170,6 +176,10 @@ struct FrameReader {
     /// section on (Stream Cancellation, RFC 9204 section 4.4.2). QUICHE sends it for every
     /// request stream reset before its FIN while its own table capacity is non-zero.
     cancellation: Option<(u64, mpsc::UnboundedSender<Vec<u8>>)>,
+    /// True while decoding a field section that has not yet been acknowledged.
+    /// Ensures Stream Cancellation is sent on drop even if FIN arrived before
+    /// the QPACK encoder instructions (RFC 9204 section 2.2.2.2).
+    unacked_qpack: bool,
     /// The error code of a RESET_STREAM from the peer.
     reset: Option<u64>,
 }
@@ -181,6 +191,7 @@ impl FrameReader {
             buf: BytesMut::new(),
             fin: false,
             cancellation: None,
+            unacked_qpack: false,
             reset: None,
         }
     }
@@ -294,11 +305,13 @@ impl Drop for FrameReader {
     fn drop(&mut self) {
         if !self.fin {
             let _ = self.recv.stop(code(H3_REQUEST_CANCELLED));
-            if let Some((stream_id, instructions)) = self.cancellation.take() {
-                let mut out = Vec::new();
-                http3::qpack::stream_canceled(stream_id, &mut out);
-                let _ = instructions.send(out);
-            }
+        }
+        if (!self.fin || self.unacked_qpack)
+            && let Some((stream_id, instructions)) = self.cancellation.take()
+        {
+            let mut out = Vec::new();
+            http3::qpack::stream_canceled(stream_id, &mut out);
+            let _ = instructions.send(out);
         }
     }
 }
@@ -352,7 +365,11 @@ struct Shared {
     qpack: Qpack,
     settings_received: Notify,
     peer_settings: Mutex<Option<Vec<(u64, u64)>>>,
+    seen_control: AtomicBool,
+    seen_encoder: AtomicBool,
+    seen_decoder: AtomicBool,
     goaway: AtomicBool,
+    goaway_id: AtomicU64,
     closed: CancellationToken,
 }
 
@@ -384,9 +401,14 @@ impl H3Connection {
         let max_blocked = profile.setting(0x07).unwrap_or(0);
         let mut decoder =
             Decoder::new(capacity, max_blocked).map_err(|_| protocol("Invalid QPACK settings"))?;
-        if let Some(size) = profile.setting(0x06) {
-            decoder.set_max_encoded_string_size(usize::try_from(size).unwrap_or(usize::MAX));
-        }
+        let max_field_section = profile
+            .setting(0x06)
+            .map_or(MAX_HEADER_SECTION_BYTES, |size| {
+                size.min(MAX_HEADER_SECTION_BYTES)
+            });
+        decoder.set_max_encoded_string_size(
+            usize::try_from(max_field_section).unwrap_or(MAX_HEADER_SECTION_BYTES as usize),
+        );
         let shared = Arc::new(Shared {
             quic: quic.clone(),
             qpack: Qpack {
@@ -399,7 +421,11 @@ impl H3Connection {
             },
             settings_received: Notify::new(),
             peer_settings: Mutex::new(None),
+            seen_control: AtomicBool::new(false),
+            seen_encoder: AtomicBool::new(false),
+            seen_decoder: AtomicBool::new(false),
             goaway: AtomicBool::new(false),
+            goaway_id: AtomicU64::new(u64::MAX),
             closed: CancellationToken::new(),
         });
 
@@ -433,18 +459,27 @@ impl H3Connection {
                 };
                 if stream.is_none() {
                     let Ok(mut opened) = writer.quic.open_uni().await else {
+                        if !writer.closed.is_cancelled() {
+                            writer.fail(H3_CLOSED_CRITICAL_STREAM, "QPACK decoder stream failed");
+                        }
                         return;
                     };
-                    let mut preface = Vec::new();
-                    put_varint(&mut preface, STREAM_QPACK_DECODER);
-                    if opened.write_all(&preface).await.is_err() {
+                    let mut packet = Vec::with_capacity(1 + bytes.len());
+                    put_varint(&mut packet, STREAM_QPACK_DECODER);
+                    packet.extend_from_slice(&bytes);
+                    if opened.write_all(&packet).await.is_err() {
+                        if !writer.closed.is_cancelled() {
+                            writer.fail(H3_CLOSED_CRITICAL_STREAM, "QPACK decoder stream failed");
+                        }
                         return;
                     }
                     stream = Some(opened);
-                }
-                if let Some(stream) = stream.as_mut()
+                } else if let Some(stream) = stream.as_mut()
                     && stream.write_all(&bytes).await.is_err()
                 {
+                    if !writer.closed.is_cancelled() {
+                        writer.fail(H3_CLOSED_CRITICAL_STREAM, "QPACK decoder stream failed");
+                    }
                     return;
                 }
             }
@@ -528,6 +563,15 @@ impl H3Connection {
 
     /// Opens a request stream. Failing here means nothing was sent on this connection.
     pub(crate) async fn open(&self) -> Result<(SendStream, RecvStream)> {
+        if !self.is_usable() {
+            return Err(if self.shared.goaway.load(Ordering::SeqCst) {
+                Error::new("ERR_CONNECT", "connect", "HTTP/3 connection is going away")
+            } else if let Some(reason) = self.shared.quic.close_reason() {
+                connection_error(&reason, "connect")
+            } else {
+                Error::new("ERR_CONNECT", "connect", "HTTP/3 connection closed")
+            });
+        }
         self.shared.quic.open_bi().await.map_err(|e| {
             if self.shared.goaway.load(Ordering::SeqCst) {
                 Error::new("ERR_CONNECT", "connect", "HTTP/3 connection is going away")
@@ -641,7 +685,15 @@ impl H3Connection {
         }
 
         // Response: interim (1xx) responses are skipped until the final HEADERS frame.
-        let max_size = self.profile.setting(0x06).unwrap_or(u64::MAX);
+        let max_size = self
+            .profile
+            .setting(0x06)
+            .map_or(MAX_HEADER_SECTION_BYTES, |s| {
+                s.min(MAX_HEADER_SECTION_BYTES)
+            });
+        let max_frame = max_size
+            .saturating_mul(2)
+            .clamp(65536, MAX_HEADER_FRAME_BYTES);
         let (status, headers) = loop {
             let frame = tokio::select! {
                 _ = self.shared.closed.cancelled() => {
@@ -662,7 +714,7 @@ impl H3Connection {
             };
             match kind {
                 FRAME_HEADERS => {
-                    if length > max_size.saturating_mul(2).max(65536) {
+                    if length > max_frame {
                         return Err(fatal(Error::new(
                             "ERR_RESOURCE_LIMIT",
                             "headers",
@@ -674,8 +726,15 @@ impl H3Connection {
                         Ok(block) => block,
                         Err(error) => return Err(self.read_failed(&reader, &error)),
                     };
+                    reader.unacked_qpack = true;
                     let fields = self.decode(stream_id, &mut block, max_size).await?;
+                    reader.unacked_qpack = false;
                     let (status, headers) = response_head(fields).map_err(fatal)?;
+                    if status == StatusCode::SWITCHING_PROTOCOLS {
+                        return Err(fatal(protocol(
+                            "HTTP/3 does not allow 101 Switching Protocols",
+                        )));
+                    }
                     if status.is_informational() {
                         continue;
                     }
@@ -710,10 +769,7 @@ impl H3Connection {
         let length = if no_body {
             Some(0)
         } else {
-            headers
-                .get(http::header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
+            parse_content_length(&headers).map_err(fatal)?
         };
         // The request side keeps running while the response streams; it is reset only if the
         // response is abandoned before its end.
@@ -721,6 +777,9 @@ impl H3Connection {
             reader,
             connection: self.clone(),
             stream_id,
+            max_header_size: max_size,
+            max_header_frame: max_frame,
+            seen_trailers: false,
             state: BodyState::Frames,
             length,
             received: 0,
@@ -849,17 +908,41 @@ fn response_head(fields: Vec<HeaderField<'static>>) -> Result<(StatusCode, Heade
             continue;
         }
         regular = true;
-        let name =
-            HeaderName::from_bytes(&name).map_err(|_| protocol("Invalid HTTP/3 header name"))?;
-        if name.as_str().bytes().any(|b| b.is_ascii_uppercase()) {
+        if name.iter().any(u8::is_ascii_uppercase) {
             return Err(protocol("Uppercase HTTP/3 header name"));
         }
+        let name =
+            HeaderName::from_bytes(&name).map_err(|_| protocol("Invalid HTTP/3 header name"))?;
         let value =
             HeaderValue::from_bytes(&value).map_err(|_| protocol("Invalid HTTP/3 header value"))?;
         headers.append(name, value);
     }
     let status = status.ok_or_else(|| protocol("HTTP/3 response without status"))?;
     Ok((status, headers))
+}
+
+/// Validates and parses all `content-length` response headers (RFC 9110 section 8.6).
+fn parse_content_length(headers: &HeaderMap) -> Result<Option<u64>> {
+    let mut parsed: Option<u64> = None;
+    for value in headers.get_all(http::header::CONTENT_LENGTH) {
+        let text = value
+            .to_str()
+            .map_err(|_| protocol("Invalid HTTP/3 content-length"))?
+            .trim();
+        if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(protocol("Invalid HTTP/3 content-length"));
+        }
+        let n = text
+            .parse::<u64>()
+            .map_err(|_| protocol("Invalid HTTP/3 content-length"))?;
+        if let Some(prev) = parsed
+            && prev != n
+        {
+            return Err(protocol("Conflicting HTTP/3 content-length headers"));
+        }
+        parsed = Some(n);
+    }
+    Ok(parsed)
 }
 
 /// The PRIORITY_UPDATE value QUICHE sends for a request's `priority` header, or `None` for the
@@ -938,15 +1021,35 @@ async fn peer_uni_stream(shared: Arc<Shared>, recv: RecvStream) {
         _ => return,
     };
     match kind {
-        STREAM_CONTROL => control_stream(&shared, &mut reader).await,
-        STREAM_QPACK_ENCODER => encoder_stream(&shared, &mut reader).await,
+        STREAM_CONTROL => {
+            if shared.seen_control.swap(true, Ordering::SeqCst) {
+                shared.fail(H3_STREAM_CREATION_ERROR, "duplicate control stream");
+                return;
+            }
+            control_stream(&shared, &mut reader).await;
+        }
+        STREAM_QPACK_ENCODER => {
+            if shared.seen_encoder.swap(true, Ordering::SeqCst) {
+                shared.fail(H3_STREAM_CREATION_ERROR, "duplicate QPACK encoder stream");
+                return;
+            }
+            encoder_stream(&shared, &mut reader).await;
+        }
         STREAM_QPACK_DECODER => {
-            // This client never inserts into the peer's table; the instructions are discarded.
-            while poll_fn(|cx| reader.poll_some(cx, u64::MAX)).await.is_ok() {}
+            if shared.seen_decoder.swap(true, Ordering::SeqCst) {
+                shared.fail(H3_STREAM_CREATION_ERROR, "duplicate QPACK decoder stream");
+                return;
+            }
+            // This client never inserts into the peer's table; the instructions are discarded,
+            // but closing a critical stream is a connection error (RFC 9204 section 4.2).
+            while !reader.fin && poll_fn(|cx| reader.poll_some(cx, u64::MAX)).await.is_ok() {}
+            if !shared.closed.is_cancelled() {
+                shared.fail(H3_CLOSED_CRITICAL_STREAM, "QPACK decoder stream closed");
+            }
         }
         STREAM_PUSH => {
             // No MAX_PUSH_ID was sent, so a push stream is an error.
-            shared.fail(0x108, "push stream without MAX_PUSH_ID");
+            shared.fail(H3_ID_ERROR, "push stream without MAX_PUSH_ID");
         }
         _ => {
             // Unknown and reserved stream types are not read (RFC 9114 section 6.2).
@@ -1006,7 +1109,23 @@ async fn control_stream(shared: &Arc<Shared>, reader: &mut FrameReader) {
                 *crate::error::lock(&shared.peer_settings) = Some(settings);
                 shared.settings_received.notify_waiters();
             }
-            FRAME_GOAWAY => shared.goaway.store(true, Ordering::SeqCst),
+            FRAME_GOAWAY => {
+                let Some((id, used)) = get_varint(&payload) else {
+                    shared.fail(H3_FRAME_ERROR, "malformed GOAWAY");
+                    return;
+                };
+                if used != payload.len() || id % 4 != 0 {
+                    shared.fail(H3_ID_ERROR, "invalid GOAWAY stream ID");
+                    return;
+                }
+                let prev = shared.goaway_id.load(Ordering::SeqCst);
+                if id > prev {
+                    shared.fail(H3_ID_ERROR, "increasing GOAWAY stream ID");
+                    return;
+                }
+                shared.goaway_id.store(id, Ordering::SeqCst);
+                shared.goaway.store(true, Ordering::SeqCst);
+            }
             FRAME_SETTINGS | FRAME_DATA | FRAME_HEADERS | FRAME_PUSH_PROMISE | 0x02 | 0x06
             | 0x08 | 0x09 | 0x0d => {
                 shared.fail(
@@ -1071,6 +1190,9 @@ pub(crate) struct H3Body {
     reader: FrameReader,
     connection: Arc<H3Connection>,
     stream_id: u64,
+    max_header_size: u64,
+    max_header_frame: u64,
+    seen_trailers: bool,
     state: BodyState,
     length: Option<u64>,
     received: u64,
@@ -1126,22 +1248,43 @@ impl Body for H3Body {
                             return Poll::Ready(Some(Err(error)));
                         }
                     };
-                    // Trailers are not exposed; they are decoded so the encoder learns of
-                    // dynamic references, and skipped if they wait on the encoder stream.
+                    // Trailers are not exposed; they are decoded under the same size bound so
+                    // the encoder learns of dynamic references and cannot trigger a QPACK bomb.
                     let decoded = this.connection.shared.qpack.try_decode(
                         this.stream_id,
                         &mut block,
-                        u64::MAX,
+                        this.max_header_size,
                         &mut None,
                     );
-                    if matches!(decoded, Ok(None))
-                        && let Some((stream_id, instructions)) = this.reader.cancellation.take()
-                    {
-                        // The encoder still counts the section as blocked: it is abandoned
-                        // (RFC 9204 section 2.2.2.2).
-                        let mut out = Vec::new();
-                        http3::qpack::stream_canceled(stream_id, &mut out);
-                        let _ = instructions.send(out);
+                    match decoded {
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            if let Some((stream_id, instructions)) = this.reader.cancellation.take()
+                            {
+                                // The encoder still counts the section as blocked: it is abandoned
+                                // (RFC 9204 section 2.2.2.2).
+                                let mut out = Vec::new();
+                                http3::qpack::stream_canceled(stream_id, &mut out);
+                                let _ = instructions.send(out);
+                            }
+                        }
+                        Err(DecoderError::HeaderTooLong(_)) => {
+                            this.done = true;
+                            this.reader.unacked_qpack = true;
+                            return Poll::Ready(Some(Err(H3Error(
+                                "HTTP/3 trailers exceeded the limit".into(),
+                            ))));
+                        }
+                        Err(_) => {
+                            this.done = true;
+                            this.connection.shared.fail(
+                                QPACK_DECOMPRESSION_FAILED,
+                                "QPACK trailer decompression failed",
+                            );
+                            return Poll::Ready(Some(Err(H3Error(
+                                "QPACK decompression failed".into(),
+                            ))));
+                        }
                     }
                     this.state = BodyState::Frames;
                 }
@@ -1155,14 +1298,35 @@ impl Body for H3Body {
                         }
                         return Poll::Ready(None);
                     }
-                    Ok(Some((FRAME_DATA, length))) => this.state = BodyState::Data(length),
+                    Ok(Some((FRAME_DATA, length))) => {
+                        if this.seen_trailers {
+                            this.done = true;
+                            this.connection
+                                .shared
+                                .fail(H3_FRAME_UNEXPECTED, "HTTP/3 DATA after trailers");
+                            return Poll::Ready(Some(Err(H3Error(
+                                "Unexpected HTTP/3 DATA after trailers".into(),
+                            ))));
+                        }
+                        this.state = BodyState::Data(length);
+                    }
                     Ok(Some((FRAME_HEADERS, length))) => {
-                        if length > 1 << 20 {
+                        if this.seen_trailers {
+                            this.done = true;
+                            this.connection
+                                .shared
+                                .fail(H3_FRAME_UNEXPECTED, "duplicate HTTP/3 trailers");
+                            return Poll::Ready(Some(Err(H3Error(
+                                "Unexpected duplicate HTTP/3 trailers".into(),
+                            ))));
+                        }
+                        if length > this.max_header_frame {
                             this.done = true;
                             return Poll::Ready(Some(Err(H3Error(
                                 "HTTP/3 trailers too large".into(),
                             ))));
                         }
+                        this.seen_trailers = true;
                         this.state = BodyState::Trailers(length as usize);
                     }
                     Ok(Some((kind, _))) if unexpected_on_request(kind) => {
@@ -1242,5 +1406,35 @@ mod tests {
             put_varint(&mut out, value);
             assert_eq!(get_varint(&out), Some((value, out.len())));
         }
+    }
+
+    #[test]
+    fn response_head_rejects_uppercase_and_validates_content_length() {
+        let upper = vec![
+            HeaderField::new(b":status".to_vec(), b"200".to_vec()),
+            HeaderField::new(b"X-Upper".to_vec(), b"1".to_vec()),
+        ];
+        assert!(response_head(upper).is_err());
+
+        let valid = vec![
+            HeaderField::new(b":status".to_vec(), b"200".to_vec()),
+            HeaderField::new(b"content-length".to_vec(), b"42".to_vec()),
+            HeaderField::new(b"content-length".to_vec(), b"42".to_vec()),
+        ];
+        let (status, headers) = response_head(valid).unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(parse_content_length(&headers).unwrap(), Some(42));
+
+        let mut bad = HeaderMap::new();
+        bad.insert(
+            http::header::CONTENT_LENGTH,
+            HeaderValue::from_static("abc"),
+        );
+        assert!(parse_content_length(&bad).is_err());
+
+        let mut conflicting = HeaderMap::new();
+        conflicting.append(http::header::CONTENT_LENGTH, HeaderValue::from_static("10"));
+        conflicting.append(http::header::CONTENT_LENGTH, HeaderValue::from_static("20"));
+        assert!(parse_content_length(&conflicting).is_err());
     }
 }

@@ -107,10 +107,11 @@ pub fn client_roots(name: &str, ca: Option<&str>, anchors: &[String]) -> Option<
             Ok(store) => store,
             Err(_) => return Some(Err(failed())),
         };
-        cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, store.clone());
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(key, store.clone());
         return Some(Ok(store));
     };
     Some(

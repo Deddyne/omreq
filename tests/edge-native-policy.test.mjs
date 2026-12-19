@@ -101,28 +101,28 @@ test('L-02: a redirect that drops the body removes every request-body header', a
 });
 
 test('L-15/P-03: zero stream windows are rejected; custom profiles get an adaptive window', async () => {
+  const { createRequire } = await import('node:module');
+  const require = createRequire(new URL('../packages/omreq/package.json', import.meta.url));
+  const addon = require(nativePackage);
   for (const http2 of [
     { initialWindowSize: 0 },
     { settings: [{ name: 'initialWindowSize', value: 0 }] },
-  ])
-    await assert.rejects(
-      checkProfile(
-        custom((p) => {
-          p.transport.http2 = http2;
-        }),
-      ),
-      /ERR_PROFILE_INVALID/,
-    );
-  const c = createClient({
-    profile: custom((p) => {
-      p.transport.http2 = { initialWindowSize: 0 };
-    }),
-  });
-  try {
-    await assert.rejects(c.get('http://127.0.0.1:1/'), { code: 'ERR_PROFILE_INVALID' });
-  } finally {
-    await c.close();
+  ]) {
+    const invalidProfile = custom((p) => {
+      p.transport.http2 = http2;
+    });
+    await assert.rejects(checkProfile(invalidProfile), { code: 'ERR_PROFILE_INVALID' });
+    assert.throws(() => addon.checkProfile(JSON.stringify(invalidProfile)), /ERR_PROFILE_INVALID/);
   }
+  assert.throws(
+    () =>
+      createClient({
+        profile: custom((p) => {
+          p.transport.http2 = { initialWindowSize: 0 };
+        }),
+      }),
+    { code: 'ERR_PROFILE_INVALID' },
+  );
   const adaptive = await checkProfile(JSON.parse(profileText));
   assert.equal(adaptive.normalizedConfig.transport.http2.adaptiveWindow, true);
   const fixed = await checkProfile(
@@ -135,6 +135,9 @@ test('L-15/P-03: zero stream windows are rejected; custom profiles get an adapti
 });
 
 test('L-17: cipher suites must be negotiable within the TLS version range', async () => {
+  const { createRequire } = await import('node:module');
+  const require = createRequire(new URL('../packages/omreq/package.json', import.meta.url));
+  const addon = require(nativePackage);
   const tls13 = ['TLS_AES_128_GCM_SHA256'];
   const tls12 = ['TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256'];
   // BoringSSL needs a TLS 1.2 suite in any cipher list (TLS 1.3 suites only
@@ -144,15 +147,13 @@ test('L-17: cipher suites must be negotiable within the TLS version range', asyn
     { cipherSuites: tls13, maxVersion: '1.2' },
     { cipherSuites: tls13, minVersion: '1.3' },
     { cipherSuites: tls12, minVersion: '1.3' },
-  ])
-    await assert.rejects(
-      checkProfile(
-        custom((p) => {
-          p.transport.tls = tls;
-        }),
-      ),
-      /ERR_PROFILE_INVALID/,
-    );
+  ]) {
+    const invalidProfile = custom((p) => {
+      p.transport.tls = tls;
+    });
+    await assert.rejects(checkProfile(invalidProfile), { code: 'ERR_PROFILE_INVALID' });
+    assert.throws(() => addon.checkProfile(JSON.stringify(invalidProfile)), /ERR_PROFILE_INVALID/);
+  }
   for (const tls of [
     { cipherSuites: tls12 },
     { cipherSuites: tls12, maxVersion: '1.2' },

@@ -123,13 +123,13 @@ export function loadNative(): NativeModule {
       'native-load',
       'Linux builds require glibc; musl (Alpine) is not supported yet',
     );
-  if (!process.versions.bun && Number(process.versions.node.split('.')[0]) < MIN_NODE_MAJOR)
+  if (!process.versions.bun && !(Number(process.versions.node?.split('.')[0]) >= MIN_NODE_MAJOR))
     throw new OmreqError(
       'ERR_UNSUPPORTED_RUNTIME',
       'native-load',
       `Use Node ${MIN_NODE_MAJOR} or newer, or Bun`,
     );
-  if (Number(process.versions.napi) < 8)
+  if (!(Number(process.versions.napi) >= 8))
     throw new OmreqError('ERR_UNSUPPORTED_RUNTIME', 'native-load', 'Node-API 8 is required');
   let entry: string;
   try {

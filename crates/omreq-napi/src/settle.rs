@@ -1,13 +1,14 @@
-//! One process-wide completion channel for native promises.
+//! Per-environment completion channel for native promises.
 //!
 //! `Env::spawn_future` creates a threadsafe function per call; at tens of
 //! thousands of requests per second that creation, its finalization and the
-//! extra wake-up dominate the JavaScript thread. Here every promise settles
-//! through a single threadsafe function: a worker queues the finished value,
-//! and one wake-up of the JavaScript thread settles everything queued.
+//! extra wake-up dominate the JavaScript thread. Here every promise within a
+//! JavaScript environment (`napi_env`) settles through that environment's own
+//! threadsafe function: a worker queues the finished value, and one wake-up of
+//! that environment's JavaScript thread settles everything queued.
 //!
-//! The channel is referenced (keeps the event loop alive) only while promises
-//! are pending, so an idle client does not hold the process open.
+//! Each channel is referenced (keeps its event loop alive) only while promises
+//! are pending, so an idle client does not hold the process or worker open.
 //!
 //! A panic never crosses the FFI boundary: a panicking future rejects its
 //! promise, and a panic while converting or dropping a value on the
@@ -19,13 +20,16 @@ use napi::{
 };
 use std::{
     any::Any,
-    cell::Cell,
+    collections::HashMap,
     ffi::c_void,
     future::Future,
     panic::{AssertUnwindSafe, catch_unwind},
     pin::pin,
     ptr,
-    sync::{PoisonError, RwLock},
+    sync::{
+        Arc, OnceLock, PoisonError, RwLock,
+        atomic::{AtomicU32, Ordering},
+    },
     task::Poll,
 };
 
@@ -34,16 +38,44 @@ struct Completion {
     deferred: sys::napi_deferred,
     settle: Settle,
 }
-// The deferred handle is only used on the JavaScript thread, in `call_js`.
+// The deferred handle is only used on the owning environment's JavaScript thread, in `call_js`.
 unsafe impl Send for Completion {}
 
-/// The channel's threadsafe function; null before first use and after the
-/// environment tore it down. Calls hold the read lock so teardown cannot free
-/// the function underneath them.
-static CHANNEL: RwLock<usize> = RwLock::new(0);
-thread_local! {
-    // Pending promises; JavaScript thread only.
-    static PENDING: Cell<u32> = const { Cell::new(0) };
+/// Completion channel bound to one `napi_env` (main thread or worker thread).
+struct EnvChannel {
+    env_key: usize,
+    /// The threadsafe function pointer, or `0` after the environment finalized it.
+    /// Worker calls hold the read lock so teardown cannot free the function underneath them.
+    tsfn: RwLock<usize>,
+    /// Pending promises on this environment's JavaScript thread.
+    pending: AtomicU32,
+}
+
+impl EnvChannel {
+    fn deliver(&self, completion: Completion) {
+        let data = Box::into_raw(Box::new(completion));
+        let tsfn = self.tsfn.read().unwrap_or_else(PoisonError::into_inner);
+        if *tsfn != 0 {
+            let status = unsafe {
+                sys::napi_call_threadsafe_function(
+                    *tsfn as sys::napi_threadsafe_function,
+                    data.cast(),
+                    sys::ThreadsafeFunctionCallMode::nonblocking,
+                )
+            };
+            if status == sys::Status::napi_ok {
+                return;
+            }
+        }
+        drop(tsfn);
+        // The environment is gone; the promise can never be observed.
+        drop(unsafe { Box::from_raw(data) });
+    }
+}
+
+fn channels() -> &'static RwLock<HashMap<usize, Arc<EnvChannel>>> {
+    static CHANNELS: OnceLock<RwLock<HashMap<usize, Arc<EnvChannel>>>> = OnceLock::new();
+    CHANNELS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 /// Rejection for a panic in native code. Rust panics are bugs; the message is
@@ -55,15 +87,29 @@ pub(crate) fn panic_error(_panic: Box<dyn Any + Send>) -> Error {
     )
 }
 
-unsafe extern "C" fn finalize(_env: sys::napi_env, _data: *mut c_void, _hint: *mut c_void) {
-    // The lock only guards a plain integer, so a poisoned one is still valid.
-    *CHANNEL.write().unwrap_or_else(PoisonError::into_inner) = 0;
+unsafe extern "C" fn finalize(_env: sys::napi_env, data: *mut c_void, _hint: *mut c_void) {
+    if data.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `data` was created with `Arc::into_raw` in `channel()` and is
+        // finalized exactly once by Node-API after all `call_js` invocations finish.
+        let channel = unsafe { Arc::from_raw(data.cast::<EnvChannel>()) };
+        *channel.tsfn.write().unwrap_or_else(PoisonError::into_inner) = 0;
+        let mut map = channels().write().unwrap_or_else(PoisonError::into_inner);
+        if map
+            .get(&channel.env_key)
+            .is_some_and(|existing| Arc::ptr_eq(existing, &channel))
+        {
+            map.remove(&channel.env_key);
+        }
+    }));
 }
 
 unsafe extern "C" fn call_js(
     env: sys::napi_env,
     _callback: sys::napi_value,
-    _context: *mut c_void,
+    context: *mut c_void,
     data: *mut c_void,
 ) {
     let completion = unsafe { Box::from_raw(data.cast::<Completion>()) };
@@ -95,101 +141,122 @@ unsafe extern "C" fn call_js(
                 sys::napi_reject_deferred(env, deferred, reason);
             }
         }
-        let left = PENDING.with(|p| {
-            let left = p.get().saturating_sub(1);
-            p.set(left);
-            left
-        });
-        if left == 0 {
-            let channel = CHANNEL.read().unwrap_or_else(PoisonError::into_inner);
-            if *channel != 0 {
-                sys::napi_unref_threadsafe_function(env, *channel as sys::napi_threadsafe_function);
+        if !context.is_null() {
+            // SAFETY: `context` points to the `EnvChannel` whose strong Arc is
+            // retained until `finalize` runs after all `call_js` callbacks return.
+            let channel = &*context.cast::<EnvChannel>();
+            let left = channel.pending.load(Ordering::Relaxed).saturating_sub(1);
+            channel.pending.store(left, Ordering::Relaxed);
+            if left == 0 {
+                let tsfn = channel.tsfn.read().unwrap_or_else(PoisonError::into_inner);
+                if *tsfn != 0 {
+                    sys::napi_unref_threadsafe_function(
+                        env,
+                        *tsfn as sys::napi_threadsafe_function,
+                    );
+                }
             }
         }
     }
 }
 
-fn channel(env: sys::napi_env) -> Result<sys::napi_threadsafe_function> {
-    let current = *CHANNEL
+fn channel(env: sys::napi_env) -> Result<Arc<EnvChannel>> {
+    let env_key = env as usize;
+    if let Some(existing) = channels()
         .read()
-        .map_err(|_| Error::from_reason("completion channel"))?;
-    if current != 0 {
-        return Ok(current as sys::napi_threadsafe_function);
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&env_key)
+        .cloned()
+        && *existing.tsfn.read().unwrap_or_else(PoisonError::into_inner) != 0
+    {
+        return Ok(existing);
     }
-    let mut channel = CHANNEL
-        .write()
-        .map_err(|_| Error::from_reason("completion channel"))?;
-    if *channel != 0 {
-        return Ok(*channel as sys::napi_threadsafe_function);
+    let mut map = channels().write().unwrap_or_else(PoisonError::into_inner);
+    if let Some(existing) = map.get(&env_key).cloned()
+        && *existing.tsfn.read().unwrap_or_else(PoisonError::into_inner) != 0
+    {
+        return Ok(existing);
     }
+    let entry = Arc::new(EnvChannel {
+        env_key,
+        tsfn: RwLock::new(0),
+        pending: AtomicU32::new(0),
+    });
+    // One strong Arc owned by the TSFN until `finalize` reclaims it.
+    let raw_ctx = Arc::into_raw(entry.clone()).cast_mut().cast::<c_void>();
     unsafe {
         let mut name = ptr::null_mut();
-        check_status!(sys::napi_create_string_utf8(
+        if let Err(error) = check_status!(sys::napi_create_string_utf8(
             env,
             c"omreq.settle".as_ptr(),
             "omreq.settle".len() as isize,
             &mut name,
-        ))?;
+        )) {
+            drop(Arc::from_raw(raw_ctx.cast::<EnvChannel>()));
+            return Err(error);
+        }
         let mut tsfn = ptr::null_mut();
-        check_status!(sys::napi_create_threadsafe_function(
+        if let Err(error) = check_status!(sys::napi_create_threadsafe_function(
             env,
             ptr::null_mut(),
             ptr::null_mut(),
             name,
             0,
             1,
-            ptr::null_mut(),
+            raw_ctx,
             Some(finalize),
-            ptr::null_mut(),
+            raw_ctx,
             Some(call_js),
             &mut tsfn,
-        ))?;
-        check_status!(sys::napi_unref_threadsafe_function(env, tsfn))?;
-        *channel = tsfn as usize;
-        Ok(tsfn)
-    }
-}
-
-fn deliver(completion: Completion) {
-    let data = Box::into_raw(Box::new(completion));
-    let channel = CHANNEL.read().unwrap_or_else(PoisonError::into_inner);
-    if *channel != 0 {
-        let status = unsafe {
-            sys::napi_call_threadsafe_function(
-                *channel as sys::napi_threadsafe_function,
-                data.cast(),
-                sys::ThreadsafeFunctionCallMode::nonblocking,
-            )
-        };
-        if status == sys::Status::napi_ok {
-            return;
+        )) {
+            drop(Arc::from_raw(raw_ctx.cast::<EnvChannel>()));
+            return Err(error);
         }
+        if let Err(error) = check_status!(sys::napi_unref_threadsafe_function(env, tsfn)) {
+            sys::napi_release_threadsafe_function(tsfn, sys::ThreadsafeFunctionReleaseMode::abort);
+            return Err(error);
+        }
+        *entry.tsfn.write().unwrap_or_else(PoisonError::into_inner) = tsfn as usize;
+        map.insert(env_key, entry.clone());
+        Ok(entry)
     }
-    drop(channel);
-    // The environment is gone; the promise can never be observed.
-    drop(unsafe { Box::from_raw(data) });
 }
 
 /// Runs `future` on the runtime and settles the returned promise with its
-/// output through the shared channel.
+/// output through the owning environment's shared channel.
 pub fn spawn<'env, T, F>(env: &'env Env, future: F) -> Result<PromiseRaw<'env, T>>
 where
     T: ToNapiValue + Send + 'static,
     F: Future<Output = Result<T>> + Send + 'static,
 {
     let raw = env.raw();
-    let tsfn = channel(raw)?;
+    let ch = channel(raw)?;
+    let was = ch.pending.load(Ordering::Relaxed);
+    let next = was
+        .checked_add(1)
+        .ok_or_else(|| Error::from_reason("too many pending promises"))?;
+    let tsfn = *ch.tsfn.read().unwrap_or_else(PoisonError::into_inner);
+    if tsfn == 0 {
+        return Err(Error::from_reason("completion channel closed"));
+    }
+    if was == 0 {
+        check_status!(unsafe {
+            sys::napi_ref_threadsafe_function(raw, tsfn as sys::napi_threadsafe_function)
+        })?;
+    }
     let mut deferred = ptr::null_mut();
     let mut promise = ptr::null_mut();
-    check_status!(unsafe { sys::napi_create_promise(raw, &mut deferred, &mut promise) })?;
-    let was = PENDING.with(|p| {
-        let was = p.get();
-        p.set(was + 1);
-        was
-    });
-    if was == 0 {
-        check_status!(unsafe { sys::napi_ref_threadsafe_function(raw, tsfn) })?;
+    if let Err(error) =
+        check_status!(unsafe { sys::napi_create_promise(raw, &mut deferred, &mut promise) })
+    {
+        if was == 0 {
+            unsafe {
+                sys::napi_unref_threadsafe_function(raw, tsfn as sys::napi_threadsafe_function);
+            }
+        }
+        return Err(error);
     }
+    ch.pending.store(next, Ordering::Relaxed);
     let deferred = deferred as usize;
     napi::bindgen_prelude::spawn(async move {
         // A panicking future still settles its promise (and releases the
@@ -202,7 +269,7 @@ where
             }
         })
         .await;
-        deliver(Completion {
+        ch.deliver(Completion {
             deferred: deferred as sys::napi_deferred,
             settle: Box::new(move |env| match result {
                 Ok(value) => unsafe { T::to_napi_value(env, value) },

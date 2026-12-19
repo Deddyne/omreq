@@ -15,7 +15,7 @@ use std::collections::hash_map::Entry;
 use std::mem::size_of;
 use url::{Host, Url};
 
-pub(crate) const PSL_VERSION: &str = "psl/2.1.254";
+pub(crate) const PSL_VERSION: &str = "psl/2.1.276";
 const MAX_COOKIES: usize = 3_000;
 const MAX_DOMAIN_COOKIES: usize = 180;
 /// RFC 6265bis: limit on the cookie name plus value octets.
@@ -406,6 +406,7 @@ impl CookieJar {
             bucket.entries.iter().position(|entry| {
                 entry.cookie.name == cookie.name
                     && entry.cookie.path == cookie.path
+                    && entry.cookie.host_only == cookie.host_only
                     && (cookie.name.is_ascii() || entry.latin1 == latin1)
             })
         });
@@ -1020,7 +1021,7 @@ mod tests {
             header(&mut jar, "https://alice.github.io/"),
             Some("b=2".into())
         );
-        assert_eq!(PSL_VERSION, "psl/2.1.254");
+        assert_eq!(PSL_VERSION, "psl/2.1.276");
     }
     #[test]
     fn default_path_matching_and_stable_duplicate_name_order() {
@@ -1402,7 +1403,7 @@ mod tests {
             "space=a b; comma=a,b; quote=\"unclosed; back=a\\b; utf8=café ✓; \
              bad name=x; tab=a\tb; nameless-explicit; padded=v; empty="
         );
-        assert!(http::HeaderValue::from_str(&text).is_ok());
+        assert!(http::HeaderValue::from_bytes(text.as_bytes()).is_ok());
         let bytes = jar.header_bytes(&url("https://example.com/"), NOW).unwrap();
         assert_eq!(bytes.as_deref(), Some(text.as_bytes()));
         // The 4096-octet bound covers name + value, not attributes.
@@ -1705,5 +1706,36 @@ mod tests {
         assert_invariants(&jar);
         jar.clear();
         assert!(jar.domains.is_empty() && jar.groups.is_empty());
+    }
+
+    #[test]
+    fn subdomain_cannot_overwrite_or_delete_parent_host_only_cookie() {
+        let mut jar = CookieJar::default();
+        set(
+            &mut jar,
+            "session=parent; Secure; Path=/",
+            "https://example.com/",
+        );
+        // A subdomain setting a domain cookie on example.com must not overwrite the host-only cookie.
+        set(
+            &mut jar,
+            "session=sub; Domain=example.com; Secure; Path=/",
+            "https://sub.example.com/",
+        );
+        let parent_cookies = header(&mut jar, "https://example.com/").unwrap();
+        assert!(parent_cookies.contains("session=parent"));
+        assert!(parent_cookies.contains("session=sub"));
+        // Expiring the domain cookie from the subdomain leaves the parent host-only cookie intact.
+        set(
+            &mut jar,
+            "session=gone; Domain=example.com; Max-Age=0; Path=/",
+            "https://sub.example.com/",
+        );
+        assert_eq!(
+            header(&mut jar, "https://example.com/"),
+            Some("session=parent".into())
+        );
+        assert_eq!(header(&mut jar, "https://sub.example.com/"), None);
+        assert_invariants(&jar);
     }
 }

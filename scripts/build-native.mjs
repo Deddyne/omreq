@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { currentTarget } from './native-target.mjs';
 
 const target = currentTarget();
@@ -13,10 +14,12 @@ execFileSync(process.execPath, ['scripts/verify-cookies.mjs'], { stdio: 'inherit
 // carry the builder's home directory or checkout location. Later rustc
 // remappings win, so the most specific prefixes come last.
 const home = homedir();
+const cargoHome = process.env.CARGO_HOME || join(home, '.cargo');
+const rustupHome = process.env.RUSTUP_HOME || join(home, '.rustup');
 const prefixes = [
   [home, '~'],
-  [`${home}/.cargo`, 'cargo'],
-  [`${home}/.rustup`, 'rustup'],
+  [cargoHome, 'cargo'],
+  [rustupHome, 'rustup'],
   [process.cwd(), 'omreq'],
 ];
 const rustflags = prefixes.map(([from, to]) => `--remap-path-prefix=${from}=${to}`);
@@ -84,7 +87,7 @@ const manifest = {
   vendorManifestSha256: createHash('sha256')
     .update(readFileSync('patches/vendor-manifest.json'))
     .digest('hex'),
-  stage: 'internal-prototype',
+  stage: 'release',
   nodeApi: 8,
   bridgeAbi: JSON.parse(readFileSync('bridge.json', 'utf8')).abi,
   target: target.triple,
