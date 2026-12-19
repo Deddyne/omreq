@@ -58,7 +58,7 @@ if (process.platform === 'darwin') {
 renameSync(staged, binary);
 const run = (command, args) => {
   try {
-    return execFileSync(command, args, { encoding: 'utf8' }).trim();
+    return execFileSync(command, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).trim();
   } catch {
     return null;
   }
@@ -98,7 +98,12 @@ const manifest = {
   rust: run('rustc', ['--version']),
   ...platformInfo,
   cmake: run('cmake', ['--version'])?.split('\n')[0] ?? null,
-  dependencyGraph: JSON.parse(run('cargo', ['metadata', '--locked', '--format-version', '1'])),
+  dependencyGraph: JSON.parse(
+    execFileSync('cargo', ['metadata', '--locked', '--format-version', '1'], {
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+    }),
+  ),
 };
 const publicManifest = {
   ...manifest,
