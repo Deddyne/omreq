@@ -10,6 +10,8 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 
+let built = false;
+
 /** Builds the h3 recorder server once and returns its path. */
 export function h3FixtureBinary() {
   const binary = join(
@@ -18,11 +20,13 @@ export function h3FixtureBinary() {
     'debug',
     process.platform === 'win32' ? 'omreq-h3-fixture.exe' : 'omreq-h3-fixture',
   );
-  if (!process.env.OMREQ_H3_FIXTURE_SKIP_BUILD || !existsSync(binary))
-    execFileSync('cargo', ['build', '--quiet', '-p', 'omreq-h3-fixture'], {
+  if (!built && (!process.env.OMREQ_H3_FIXTURE_SKIP_BUILD || !existsSync(binary))) {
+    execFileSync('cargo', ['build', '--quiet', '--locked', '-p', 'omreq-h3-fixture'], {
       cwd: root,
       stdio: 'inherit',
     });
+    built = true;
+  }
   return binary;
 }
 

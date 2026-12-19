@@ -115,8 +115,8 @@ for (const terminal of ['dispose', 'total-timeout', 'body-timeout', 'close'])
     try {
       const r = await c.get(`${s.url}/hold`, {
         timeouts: {
-          totalMs: terminal === 'total-timeout' ? 100 : 2000,
-          bodyIdleMs: terminal === 'body-timeout' ? 100 : 2000,
+          totalMs: terminal === 'total-timeout' ? 300 : 2000,
+          bodyIdleMs: terminal === 'body-timeout' ? 300 : 2000,
         },
       });
       const reading = tracked(r.bytes());

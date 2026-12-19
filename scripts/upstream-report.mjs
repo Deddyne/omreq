@@ -25,12 +25,15 @@ const platforms = readdirSync(dir)
   .sort()
   .map((d) => ({ dir: join(dir, d), ...JSON.parse(read(join(dir, d, 'status.json'))) }));
 const expected = Number(process.env.PLATFORMS ?? 3);
-const verified =
-  summary.ok &&
-  platforms.length === expected &&
-  platforms.every((p) =>
-    p.steps.every((s) => s.outcome !== 'failure' && s.outcome !== 'cancelled'),
+const requiredSteps = (target) =>
+  target === 'linux-x64' ? ['apply', 'build', 'check', 'transport'] : ['apply', 'build', 'check'];
+const platformPassed = (p) =>
+  (!p.jobStatus || p.jobStatus === 'success') &&
+  p.steps.every((s) => s.outcome !== 'failure' && s.outcome !== 'cancelled') &&
+  requiredSteps(p.target).every((name) =>
+    p.steps.some((s) => s.name === name && s.outcome === 'success'),
   );
+const verified = summary.ok && platforms.length === expected && platforms.every(platformPassed);
 const ok = summary.ok && verified;
 
 const lines = [];

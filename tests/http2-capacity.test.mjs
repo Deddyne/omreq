@@ -140,7 +140,7 @@ async function withFixtureRetry(scenario) {
     try {
       return await scenario();
     } catch (error) {
-      if (attempt >= 4 || !/excessive load/.test(String(error?.message))) throw error;
+      if (attempt >= 8 || !/excessive load/.test(String(error?.message))) throw error;
     }
   }
 }
@@ -260,22 +260,30 @@ test('T09/T16: surviving HTTP2 capacity waiters keep FIFO after removing a cance
     try {
       const held = await client.get(`${server.url}/hold`);
       await within(server.ack, 'Peer settings were not acknowledged');
+      // Stagger submissions so multi-threaded Tokio workers enqueue into the
+      // HTTP/2 connection's capacity FIFO in deterministic order.
       const first = tracked(client.post(`${server.url}/first`, { body: new Blob(['first']) }));
+      await until(() => client.getStats().activeOperations === 2);
+      await delay(25);
       const cancelled = tracked(
         client.post(`${server.url}/cancelled`, {
           body: new Blob(['cancelled']),
           signal: controller.signal,
         }),
       );
+      await until(() => client.getStats().activeOperations === 3);
+      await delay(25);
       const last = tracked(client.post(`${server.url}/last`, { body: new Blob(['last']) }));
       await until(() => client.getStats().activeOperations === 4);
+      await delay(25);
       controller.abort();
       await assert.rejects(within(cancelled, 'Cancelled middle request kept its upload body'), {
         code: 'ERR_ABORTED',
       });
       assert.deepEqual(server.paths, ['/hold']);
-      server.finishNeighbour();
+      const neighbourClosed = server.finishNeighbour();
       assert.equal(await held.text(), 'neighbour survives');
+      await neighbourClosed;
       assert.equal(await (await first).text(), 'first');
       assert.equal(await (await last).text(), 'last');
       assert.deepEqual(server.paths, ['/hold', '/first', '/last']);

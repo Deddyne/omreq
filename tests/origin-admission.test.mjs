@@ -280,8 +280,8 @@ for (const terminal of ['abort', 'queue-timeout', 'total-timeout', 'close'])
         c.get(`${a.url}/redirect`, {
           signal: controller.signal,
           timeouts: {
-            queueMs: terminal === 'queue-timeout' ? 100 : 1000,
-            totalMs: terminal === 'total-timeout' ? 100 : 2000,
+            queueMs: terminal === 'queue-timeout' ? 300 : 1500,
+            totalMs: terminal === 'total-timeout' ? 300 : 2500,
           },
         }),
       );

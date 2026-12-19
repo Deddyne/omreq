@@ -65,7 +65,7 @@ exactly, on Node and Bun. JA3/JA4/Akamai hashes leave most of those bytes out.
 - TypeScript types, ESM and CommonJS.
 
 Prebuilt native modules ship as optional packages, so installing runs no compiler:
-`@omreq/darwin-arm64` (macOS 26+), `@omreq/linux-x64-gnu` (glibc 2.35+),
+`@omreq/darwin-arm64` (macOS 15+), `@omreq/linux-x64-gnu` (glibc 2.35+),
 `@omreq/win32-x64-msvc` (Windows 10/11). Runtimes: Node.js 22+ and Bun.
 
 ## Documentation

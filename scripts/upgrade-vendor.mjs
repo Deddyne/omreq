@@ -95,6 +95,8 @@ function clone(repo) {
     if (!existsSync(dir))
       run('git', [
         'clone',
+        '-c',
+        'core.autocrlf=false',
         '--quiet',
         '--filter=blob:none',
         '--no-checkout',
@@ -105,7 +107,8 @@ function clone(repo) {
   }
   return clones.get(repo);
 }
-const git = (repo, argv) => run('git', ['-C', clone(repo), ...argv]).trim();
+const git = (repo, argv) =>
+  run('git', ['-c', 'core.autocrlf=false', '-C', clone(repo), ...argv]).trim();
 function commit(repo, rev) {
   try {
     return git(repo, ['rev-parse', '--verify', `${rev}^{commit}`]);
@@ -170,12 +173,15 @@ async function fetchVendored(name, { version, rev }, label) {
   }
   // Git-based: the published crate only tells which commit a release was cut from.
   if (!rev) {
-    const published = extractCrate(
-      await downloadCrate(name, version),
-      name,
-      version,
-      `${label}-published`,
+    const file = await downloadCrate(name, version);
+    const publishedIndex = (await crateVersions(name)).find((v) => v.version === version);
+    assert(publishedIndex, `${name} ${version} is not published (or was yanked)`);
+    assert.equal(
+      sha256(readFileSync(file)),
+      publishedIndex.checksum,
+      `${name} ${version}: checksum mismatch`,
     );
+    const published = extractCrate(file, name, version, `${label}-published`);
     assert(published.rev, `${name} ${version} was published without VCS info; give a git revision`);
     rev = published.rev;
   }
@@ -263,7 +269,7 @@ function applyPatch(name, entry, oldSource, newSource, stage) {
   if (!patchText.trim()) return { status: 'none' };
   const patchFile = join(work, `${name}.patch`);
   writeFileSync(patchFile, normalizePatch(patchText, stage));
-  const attempt = spawnSync('git', ['apply', '--verbose', patchFile], {
+  const attempt = spawnSync('git', ['-c', 'core.autocrlf=false', 'apply', '--verbose', patchFile], {
     cwd: stage,
     encoding: 'utf8',
   });
@@ -286,6 +292,8 @@ function applyPatch(name, entry, oldSource, newSource, stage) {
     const merged = spawnSync(
       'git',
       [
+        '-c',
+        'core.autocrlf=false',
         'merge-file',
         '-p',
         '--diff3',
@@ -314,7 +322,10 @@ function applyPatch(name, entry, oldSource, newSource, stage) {
   const rejects = join(work, 'rejects', name);
   rmSync(rejects, { recursive: true, force: true });
   copy(newSource.dir, rejects);
-  spawnSync('git', ['apply', '--reject', patchFile], { cwd: rejects, encoding: 'utf8' });
+  spawnSync('git', ['-c', 'core.autocrlf=false', 'apply', '--reject', patchFile], {
+    cwd: rejects,
+    encoding: 'utf8',
+  });
   const rej = listFiles(rejects)
     .filter((f) => f.endsWith('.rej'))
     .map((f) => `--- ${f}\n${readFileSync(join(rejects, f), 'utf8')}`);
@@ -325,9 +336,10 @@ function applyPatch(name, entry, oldSource, newSource, stage) {
 const manifest = readJson(MANIFEST);
 const summary = { crates: [] };
 const cargoUpdates = [];
+const stagedCommits = [];
 let failed = false;
 
-async function upgradeVendored(name, target) {
+async function prepareVendored(name, target) {
   const config = VENDORED[name];
   const entry = manifest.packages.find((p) => p.name === name);
   assert(entry, `${name} is not in ${MANIFEST}`);
@@ -432,46 +444,58 @@ async function upgradeVendored(name, target) {
     return;
   }
 
-  rmSync(vendorDir, { recursive: true, force: true });
-  copy(stage, vendorDir);
-  const oldPatch = entry.patch;
-  Object.assign(entry, {
-    version: newSource.version,
-    baseRevision: newSource.rev,
-    crateSha256: newSource.crateSha256,
-    patch: `patches/${name}-${newSource.version}.patch`,
-    baseFiles: hashFiles(newSource.dir, pinnedFiles(newSource.dir)),
-  });
-  const fixtures = manifest[`${name}Fixtures`];
-  if (fixtures) {
-    // Upstream test fixtures, pinned as git blob ids.
-    const blob = (bytes) =>
-      createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
-    manifest[`${name}Fixtures`] = Object.fromEntries(
-      config.extra
-        .flatMap((item) => listFiles(vendorDir, `${item}/`))
-        .sort()
-        .map((f) => [f, blob(readFileSync(join(vendorDir, f)))]),
-    );
-  }
-  writeFileSync(MANIFEST, `${JSON.stringify(manifest, null, 2)}\n`);
-  run(process.execPath, ['scripts/refresh-transport.mjs', name, newSource.dir], {
-    stdio: 'inherit',
-  });
-  if (oldPatch !== entry.patch && existsSync(oldPatch)) unlinkSync(oldPatch);
-  Object.assign(manifest, readJson(MANIFEST));
-
-  editFiles(refFiles(), (t) => replaceVersion(t, name, record.from, record.to));
-  const transport = readJson('patches/transport.json');
-  if (transport.base?.crate === name) {
-    Object.assign(transport.base, {
+  stagedCommits.push(() => {
+    rmSync(vendorDir, { recursive: true, force: true });
+    copy(stage, vendorDir);
+    if (existsSync(join(vendorDir, 'Cargo.lock'))) {
+      // Refresh standalone vendor lockfiles tested with `--locked` (e.g. http2, quic-proto).
+      run(
+        'cargo',
+        ['metadata', '--manifest-path', join(vendorDir, 'Cargo.toml'), '--format-version', '1'],
+        {
+          stdio: 'ignore',
+        },
+      );
+    }
+    const oldPatch = entry.patch;
+    Object.assign(entry, {
       version: newSource.version,
-      revision: newSource.rev,
+      baseRevision: newSource.rev,
       crateSha256: newSource.crateSha256,
+      patch: `patches/${name}-${newSource.version}.patch`,
+      baseFiles: hashFiles(newSource.dir, pinnedFiles(newSource.dir)),
     });
-    writeFileSync('patches/transport.json', `${JSON.stringify(transport, null, 2)}\n`);
-  }
-  cargoUpdates.push(`${name}@${record.from}`);
+    const fixtures = manifest[`${name}Fixtures`];
+    if (fixtures) {
+      // Upstream test fixtures, pinned as git blob ids.
+      const blob = (bytes) =>
+        createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+      manifest[`${name}Fixtures`] = Object.fromEntries(
+        config.extra
+          .flatMap((item) => listFiles(vendorDir, `${item}/`))
+          .sort()
+          .map((f) => [f, blob(readFileSync(join(vendorDir, f)))]),
+      );
+    }
+    writeFileSync(MANIFEST, `${JSON.stringify(manifest, null, 2)}\n`);
+    run(process.execPath, ['scripts/refresh-transport.mjs', name, newSource.dir], {
+      stdio: 'inherit',
+    });
+    if (oldPatch !== entry.patch && existsSync(oldPatch)) unlinkSync(oldPatch);
+    Object.assign(manifest, readJson(MANIFEST));
+
+    editFiles(refFiles(), (t) => replaceVersion(t, name, record.from, record.to));
+    const transport = readJson('patches/transport.json');
+    if (transport.base?.crate === name) {
+      Object.assign(transport.base, {
+        version: newSource.version,
+        revision: newSource.rev,
+        crateSha256: newSource.crateSha256,
+      });
+      writeFileSync('patches/transport.json', `${JSON.stringify(transport, null, 2)}\n`);
+    }
+    cargoUpdates.push(`${name}@${record.from}`);
+  });
 }
 
 function lstatExists(path) {
@@ -495,8 +519,10 @@ async function upgradePinned(name, target) {
   log(`${name}: ${from} -> ${to}`);
   summary.crates.push({ name, kind: 'pinned', repo: config.repo, from, to });
   if (dryRun || from === to) return;
-  editFiles(refFiles(), (t) => replaceVersion(t, name, from, to));
-  cargoUpdates.push(`${name}@${from}`);
+  stagedCommits.push(() => {
+    editFiles(refFiles(), (t) => replaceVersion(t, name, from, to));
+    cargoUpdates.push(`${name}@${from}`);
+  });
 }
 
 async function upgradeGitPinned(name, target) {
@@ -527,19 +553,29 @@ async function upgradeGitPinned(name, target) {
   log(`${key}: ${fromRev.slice(0, 12)} -> ${toRev.slice(0, 12)} (${from} -> ${to})`);
   summary.crates.push(record);
   if (dryRun || fromRev === toRev) return;
-  editFiles(refFiles(), (t) => {
-    let out = t.replaceAll(fromRev, toRev);
-    if (record.boringssl.from && record.boringssl.to)
-      out = out.replaceAll(record.boringssl.from, record.boringssl.to);
-    for (const crate of config.crates) out = replaceVersion(out, crate, from, to);
-    return out;
+  stagedCommits.push(() => {
+    const files = refFiles().filter((f) => f !== 'patches/transport.json');
+    editFiles(files, (t) => {
+      let out = t.replaceAll(fromRev, toRev);
+      if (record.boringssl.from && record.boringssl.to)
+        out = out.replaceAll(record.boringssl.from, record.boringssl.to);
+      for (const crate of config.crates) out = replaceVersion(out, crate, from, to);
+      return out;
+    });
+    // Update patches/transport.json structurally so historical backport commit URLs stay intact.
+    const transport = readJson('patches/transport.json');
+    if (transport.tls) {
+      transport.tls.revision = toRev;
+      if (record.boringssl.to) transport.tls.boringSslRevision = record.boringssl.to;
+      writeFileSync('patches/transport.json', `${JSON.stringify(transport, null, 2)}\n`);
+    }
+    cargoUpdates.push(...config.crates);
   });
-  cargoUpdates.push(...config.crates);
 }
 
 // ---------------------------------------------------------------- main
 for (const { name, target } of specs) {
-  if (VENDORED[name]) await upgradeVendored(name, target);
+  if (VENDORED[name]) await prepareVendored(name, target);
   else if (PINNED[name]) await upgradePinned(name, target);
   else if (Object.entries(GIT_PINNED).some(([k, c]) => k === name || c.crates.includes(name)))
     await upgradeGitPinned(name, target);
@@ -547,6 +583,10 @@ for (const { name, target } of specs) {
     throw Error(
       `Unknown crate ${name}; expected one of ${[...Object.keys(VENDORED), ...Object.keys(PINNED), ...Object.keys(GIT_PINNED)].join(', ')}`,
     );
+}
+
+if (!failed && !dryRun) {
+  for (const commitChange of stagedCommits) commitChange();
 }
 
 if (!failed && !dryRun && cargoUpdates.length) {

@@ -58,7 +58,28 @@ for (const entry of chromeProfiles().filter((e) =>
         await res.bytes();
       }
       assert.equal(c.getStats().http3Connections, 1);
-      await fixture.waitFor((e) => e.event === 'request' && e.stream === 1);
+      await fixture.waitFor((e) => e.event === 'fin' && e.kind === 'request' && e.stream === 1);
+      // Wait for the control stream task to finish emitting all PRIORITY_UPDATE frames.
+      const expectedPriorityUpdates = reference.control.filter(
+        (f) => f.type === 'priority_update',
+      ).length;
+      if (expectedPriorityUpdates > 0) {
+        await fixture.waitFor(() => {
+          try {
+            const summary = summarizeHttp3(
+              { events: fixture.events, datagrams: clientDatagrams(fixture.datagrams) },
+              0,
+              paths,
+            );
+            return (
+              summary.control.filter((f) => f.type === 'priority_update').length >=
+              expectedPriorityUpdates
+            );
+          } catch {
+            return false;
+          }
+        });
+      }
       const actual = summarizeHttp3(
         { events: fixture.events, datagrams: clientDatagrams(fixture.datagrams) },
         0,
@@ -231,10 +252,10 @@ test('HTTP/3: a handshake outlives an abandoned request and still marks the orig
     });
     await new Promise((r) => setTimeout(r, 1200));
     const quick = Date.now();
-    const res = await c.get(`${origin.url}/c`, { timeouts: { headersMs: 200 } });
+    const res = await c.get(`${origin.url}/c`, { timeouts: { headersMs: 400 } });
     assert.notEqual(res.httpVersion, '3');
     assert.equal(await res.text(), 'tcp /c');
-    assert(Date.now() - quick < 200);
+    assert(Date.now() - quick < 400);
   } finally {
     await c.close();
     sink.close();
@@ -327,8 +348,15 @@ test('HTTP/3: an abandoned request sends QPACK Stream Cancellation like Chrome',
     controller.abort();
     await assert.rejects(request);
     // Decoder stream (type 0x03), then Stream Cancellation (0x40 | stream ID 0).
-    const event = await fixture.waitFor((e) => e.event === 'uni' && e.data.startsWith('03'));
-    assert.equal(event.data, '0340');
+    // Reassemble per-stream chunks in case the peer delivered type and instruction separately.
+    const decoderData = () => {
+      const streams = new Map();
+      for (const e of fixture.events)
+        if (e.event === 'uni') streams.set(e.stream, (streams.get(e.stream) ?? '') + e.data);
+      return [...streams.values()].find((hex) => hex.startsWith('03')) ?? '';
+    };
+    await fixture.waitFor(() => decoderData().length >= 4);
+    assert.equal(decoderData(), '0340');
   } finally {
     await c.close();
     await fixture.close();

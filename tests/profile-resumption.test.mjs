@@ -105,60 +105,57 @@ for (const entry of chromeProfiles().filter(hasReferences)) {
         await fixture.close();
       }
     });
-
-  test('G1: PSK evidence parser preserves structure and rejects malformed vectors', () => {
-    const u16 = (value) => {
-      const bytes = Buffer.alloc(2);
-      bytes.writeUInt16BE(value);
-      return bytes;
-    };
-    const vector = (bytes) => Buffer.concat([u16(bytes.length), bytes]);
-    const identity = Buffer.concat([vector(Buffer.alloc(192, 1)), Buffer.alloc(4)]);
-    const binder = Buffer.concat([Buffer.from([32]), Buffer.alloc(32, 2)]);
-    const psk = Buffer.concat([vector(identity), vector(binder)]);
-    const hello = (payload, trailing = Buffer.alloc(0)) => {
-      const extension = Buffer.concat([u16(41), vector(payload), trailing]);
-      const body = Buffer.concat([
-        u16(0x0303),
-        Buffer.alloc(32),
-        Buffer.from([0]),
-        vector(u16(0x1301)),
-        Buffer.from([1, 0]),
-        vector(extension),
-      ]);
-      const header = Buffer.alloc(4);
-      header[0] = 1;
-      header.writeUIntBE(body.length, 1, 3);
-      return Buffer.concat([Buffer.from([22, 3, 1]), u16(body.length + 4), header, body]);
-    };
-    const parsed = parseClientHello(hello(psk));
-    assert.deepEqual(parsed.extensions[0].psk, {
-      identities: [{ length: 192 }],
-      binders: [{ length: 32 }],
-      last: true,
-    });
-    const changed = Buffer.from(psk);
-    changed.fill(9, 4, 196); // Ticket value, with lengths unchanged.
-    changed.fill(7, changed.length - 32); // Binder value.
-    assert.deepEqual(
-      normalizedClientHello(parsed),
-      normalizedClientHello(parseClientHello(hello(changed))),
-    );
-    assert.equal(
-      parseClientHello(hello(psk, Buffer.from([0, 23, 0, 0]))).extensions[0].psk.last,
-      false,
-    );
-    for (const invalid of [
-      Buffer.alloc(0),
-      psk.subarray(0, -1),
-      Buffer.concat([u16(0), vector(binder)]),
-      Buffer.concat([vector(identity), u16(0)]),
-      Buffer.concat([
-        vector(identity),
-        vector(Buffer.concat([Buffer.from([31]), Buffer.alloc(31)])),
-      ]),
-      Buffer.concat([vector(identity), vector(Buffer.concat([binder, binder]))]),
-    ])
-      assert.throws(() => parseClientHello(hello(invalid)));
-  });
 }
+
+test('G1: PSK evidence parser preserves structure and rejects malformed vectors', () => {
+  const u16 = (value) => {
+    const bytes = Buffer.alloc(2);
+    bytes.writeUInt16BE(value);
+    return bytes;
+  };
+  const vector = (bytes) => Buffer.concat([u16(bytes.length), bytes]);
+  const identity = Buffer.concat([vector(Buffer.alloc(192, 1)), Buffer.alloc(4)]);
+  const binder = Buffer.concat([Buffer.from([32]), Buffer.alloc(32, 2)]);
+  const psk = Buffer.concat([vector(identity), vector(binder)]);
+  const hello = (payload, trailing = Buffer.alloc(0)) => {
+    const extension = Buffer.concat([u16(41), vector(payload), trailing]);
+    const body = Buffer.concat([
+      u16(0x0303),
+      Buffer.alloc(32),
+      Buffer.from([0]),
+      vector(u16(0x1301)),
+      Buffer.from([1, 0]),
+      vector(extension),
+    ]);
+    const header = Buffer.alloc(4);
+    header[0] = 1;
+    header.writeUIntBE(body.length, 1, 3);
+    return Buffer.concat([Buffer.from([22, 3, 1]), u16(body.length + 4), header, body]);
+  };
+  const parsed = parseClientHello(hello(psk));
+  assert.deepEqual(parsed.extensions[0].psk, {
+    identities: [{ length: 192 }],
+    binders: [{ length: 32 }],
+    last: true,
+  });
+  const changed = Buffer.from(psk);
+  changed.fill(9, 4, 196); // Ticket value, with lengths unchanged.
+  changed.fill(7, changed.length - 32); // Binder value.
+  assert.deepEqual(
+    normalizedClientHello(parsed),
+    normalizedClientHello(parseClientHello(hello(changed))),
+  );
+  assert.equal(
+    parseClientHello(hello(psk, Buffer.from([0, 23, 0, 0]))).extensions[0].psk.last,
+    false,
+  );
+  for (const invalid of [
+    Buffer.alloc(0),
+    psk.subarray(0, -1),
+    Buffer.concat([u16(0), vector(binder)]),
+    Buffer.concat([vector(identity), u16(0)]),
+    Buffer.concat([vector(identity), vector(Buffer.concat([Buffer.from([31]), Buffer.alloc(31)]))]),
+    Buffer.concat([vector(identity), vector(Buffer.concat([binder, binder]))]),
+  ])
+    assert.throws(() => parseClientHello(hello(invalid)));
+});

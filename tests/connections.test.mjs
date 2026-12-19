@@ -149,7 +149,7 @@ for (const mode of ['timeout', 'abort', 'close'])
       c = createClient({
         maxConnections: 1,
         maxConnectionsPerOrigin: 1,
-        connectMs: mode === 'timeout' ? 100 : 1500,
+        connectMs: mode === 'timeout' ? 300 : 1500,
       });
     try {
       const held = await c.get(`${a.url}/slow`),

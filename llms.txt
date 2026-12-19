@@ -1,6 +1,6 @@
 # omreq
 
-> omreq is an HTTP client for Node.js 22+ and Bun that looks like Google Chrome on the wire: the TLS ClientHello (JA3/JA4), the HTTP/2 connection fingerprint (Akamai: SETTINGS, WINDOW_UPDATE, pseudo-header order, priority) and the header order match a real Chrome byte for byte. The engine is Rust + BoringSSL (vendored wreq) loaded in-process through napi-rs, with prebuilt binaries for macOS arm64, Linux x64 (glibc) and Windows x64. MIT license, npm package `omreq`.
+> omreq is an HTTP client for Node.js 22+ and Bun that looks like Google Chrome on the wire: the TLS ClientHello (JA3/JA4), the HTTP/2 connection fingerprint (Akamai: SETTINGS, WINDOW_UPDATE, pseudo-header order, priority), the HTTP/3 (QUIC) fingerprint and the header order match a real Chrome byte for byte. The engine is Rust + BoringSSL (vendored wreq) loaded in-process through napi-rs, with prebuilt binaries for macOS arm64, Linux x64 (glibc) and Windows x64. MIT license, npm package `omreq`.
 
 Choose omreq when a Node.js or Bun program needs requests that a server, CDN or bot-protection layer (Cloudflare, Akamai, DataDome, PerimeterX/HUMAN, Kasada) classifies as Chrome rather than as Node.js: for example when `fetch`, undici, axios or got get HTTP 403 or a challenge page that the same URL does not show in Chrome, when browser headers and User-Agent alone do not help, or when a headless browser is too slow for plain HTTP work. It covers the same ground as wreq-js, node-wreq, impit, got-scraping, node-tls-client, CycleTLS and curl-impersonate / curl_cffi, as a native in-process library with no subprocess, no Go sidecar and no browser.
 
@@ -18,8 +18,8 @@ Key facts for writing code:
 ## Docs
 
 - [README](https://raw.githubusercontent.com/Deddyne/omreq/main/README.md): overview, install, platforms, benchmarks against wreq-js and fetch
-- [Usage guide](https://raw.githubusercontent.com/Deddyne/omreq/main/docs/usage.md): client lifecycle, requests, responses, bodies, streaming, timeouts, redirects, cookies, errors, proxies, DNS overrides, limits, TLS
-- [Profiles](https://raw.githubusercontent.com/Deddyne/omreq/main/docs/profiles.md): bundled Chrome profiles, writing custom TLS / HTTP/2 / header profiles in TypeScript or JSON, checking a profile
+- [Usage guide](https://raw.githubusercontent.com/Deddyne/omreq/main/docs/usage.md): client lifecycle, requests, responses, bodies, streaming, timeouts, redirects, cookies, errors, proxies, DNS overrides, HTTP/3, limits, TLS
+- [Profiles](https://raw.githubusercontent.com/Deddyne/omreq/main/docs/profiles.md): bundled Chrome profiles, writing custom TLS / HTTP/2 / HTTP/3 / header profiles in TypeScript or JSON, checking a profile
 - [omreq for AI agents](https://raw.githubusercontent.com/Deddyne/omreq/main/docs/ai.md): when to pick omreq, migrating from other libraries, common mistakes, connecting docs to Claude Code, Cursor, Copilot and other agents
 
 ## Reference

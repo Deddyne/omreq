@@ -269,8 +269,9 @@ test('T11/T07: one-shot replay fails; POST to GET stops an early hung upload bef
         };
       },
     };
+    const delayed = s.wait('/delayed-final');
     const waiting = c.post(`${s.url}/early`, { body: late });
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await delayed;
     lateReject?.(Error('late source error after upload-stop'));
     assert.equal((await (await waiting).json()).method, 'GET');
     assert.equal(c.getStats().activeOperations, 0);
