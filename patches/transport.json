@@ -8,6 +8,14 @@
   },
   "backports": [
     {
+      "id": "per-request-tcp-dial-observer",
+      "source": "Omreq per-operation diagnostics",
+      "crates": ["wreq 0.16.5"],
+      "reason": "Check the dial budget before DNS and pool eviction. Report each address attempt after a shared reservation is acquired and before socket creation. Carry the observer with the connection descriptor, outside the pool key. A reused connection does not retain its creator's observer.",
+      "regressions": ["tests/attempts.test.mjs", "tests/diagnostics.test.mjs", "tests/http3.test.mjs", "tests/proxy.test.mjs"],
+      "removeWhen": "Qualified upstream supports per-request observation and admission of individual TCP address attempts across pool races."
+    },
+    {
       "id": "cancelled-http2-capacity-waiters",
       "source": "Omreq cancellation/total deadline/FIFO fixtures with exhausted peer MAX_CONCURRENT_STREAMS",
       "crates": [

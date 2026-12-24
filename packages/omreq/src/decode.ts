@@ -1,7 +1,8 @@
 import { constants as bufferConstants } from 'node:buffer';
 import { pipeline, Readable, Transform, type TransformCallback } from 'node:stream';
 import zlib from 'node:zlib';
-import { OmreqError } from './errors.js';
+import type { RequestDiagnostics } from './diagnostics.js';
+import { OmreqError, withDiagnostics } from './errors.js';
 
 /** Content codings decoded transparently; zstd only where the runtime has it. */
 export type Coding = 'gzip' | 'deflate' | 'br' | 'zstd';
@@ -177,6 +178,7 @@ export function decodeIterator(
   onComplete: () => void,
   onError: () => Promise<void>,
   isDisposed: () => boolean,
+  diagnostics?: RequestDiagnostics,
 ): DecodeIteratorControl {
   let output: AsyncIterator<Buffer> | undefined;
   let last: Transform | undefined;
@@ -244,7 +246,7 @@ export function decodeIterator(
     } catch (error) {
       finish();
       if (!isDisposed()) await onError();
-      throw decodeFailure(error);
+      throw withDiagnostics(decodeFailure(error), diagnostics);
     } finally {
       pending = false;
     }

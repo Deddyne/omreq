@@ -120,7 +120,7 @@ pub fn profile_report(text: String) -> Result<String> {
     Ok(Profile::parse(&text).map_err(err)?.report().to_string())
 }
 /// Settled value of `NativeClient.request`:
-/// `[status, httpVersion, url, headers, redirects, body, cleaned, operation]`.
+/// `[status, httpVersion, url, headers, redirects, body, cleaned, operation, diagnostics?]`.
 /// - `url` is set only when the final URL differs from the requested one.
 /// - `headers` is `name\0value\0...` (values are Latin-1 byte strings; NUL
 ///   cannot occur in a header field), parsed lazily in JavaScript.
@@ -136,6 +136,7 @@ pub struct Started {
     redirects: Option<String>,
     body: Option<Vec<u8>>,
     cleaned: bool,
+    diagnostics: Option<String>,
     operation: Option<Arc<Operation>>,
 }
 impl Started {
@@ -174,6 +175,7 @@ impl Started {
             // A finished operation is released here, on a worker thread, not
             // when the JavaScript thread converts the result.
             operation: executed.body.is_none().then_some(operation),
+            diagnostics: executed.diagnostics,
             body: executed.body,
             cleaned,
         }
@@ -191,7 +193,11 @@ impl ToNapiValue for Started {
     unsafe fn to_napi_value(env: sys::napi_env, value: Self) -> Result<sys::napi_value> {
         unsafe {
             let mut array = std::ptr::null_mut();
-            check_status!(sys::napi_create_array_with_length(env, 8, &mut array))?;
+            check_status!(sys::napi_create_array_with_length(
+                env,
+                if value.diagnostics.is_some() { 9 } else { 8 },
+                &mut array
+            ))?;
             set(
                 env,
                 array,
@@ -233,6 +239,9 @@ impl ToNapiValue for Started {
                         },
                     )?,
                 )?;
+            }
+            if let Some(diagnostics) = value.diagnostics {
+                set(env, array, 8, String::to_napi_value(env, diagnostics)?)?;
             }
             Ok(array)
         }

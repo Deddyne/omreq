@@ -167,6 +167,7 @@ impl<R, S> HttpConnector<R, S> {
                 tcp_keepalive: TcpKeepaliveOptions::default(),
                 socket_bind: SocketBindOptions::default(),
                 socket_observer: None,
+                dial_observer: None,
                 connection_origin: None,
             }),
             resolver,
@@ -185,6 +186,9 @@ impl<R, S> HttpConnector<R, S> {
     }
     pub(crate) fn set_connection_origin(&mut self, origin: Uri) {
         self.config_mut().connection_origin = Some(origin);
+    }
+    pub(crate) fn set_dial_observer(&mut self, observer: Option<Arc<dyn crate::socket::DialObserver>>) {
+        self.config_mut().dial_observer = observer;
     }
 }
 
@@ -375,6 +379,9 @@ where
         let fut = async move {
             let options = &this.options;
 
+            if let Some(observer) = &options.dial_observer {
+                observer.check_connect().map_err(ConnectError::tcp)?;
+            }
             let (host, port) = get_host_port(options, &dst)?;
             let host = crate::util::strip_ipv6_brackets(host);
 

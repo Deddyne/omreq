@@ -188,6 +188,45 @@ for (const mode of ['timeout', 'abort', 'close'])
       await Promise.all([a.close(), b.close()]);
     }
   });
+test('T08: closing a full connection queue preserves the admission error for every waiter', async () => {
+  const a = await fixture(),
+    b = await fixture();
+  const batch = 96;
+  const c = createClient({
+    maxConnections: 1,
+    maxConnectionsPerOrigin: 1,
+    maxActiveOperations: 128,
+    maxActivePerOrigin: 128,
+    connectMs: 5000,
+  });
+  try {
+    const held = await c.get(`${a.url}/slow`);
+    let pulls = 0;
+    const waiting = Array.from({ length: batch }, () =>
+      c
+        .post(`${b.url}/echo`, {
+          body: (async function* () {
+            pulls++;
+            yield Buffer.from('probe');
+          })(),
+        })
+        .then(
+          () => 'sent',
+          (error) => error.code,
+        ),
+    );
+    await until(() => c.getStats().waitingConnections === batch);
+    await c.close();
+    assert.deepEqual(await Promise.all(waiting), Array(batch).fill('ERR_CLIENT_CLOSED'));
+    assert.equal(pulls, 0);
+    assert.equal(b.stats.connections, 0);
+    await held.dispose();
+    await zero(c);
+  } finally {
+    await c.close();
+    await Promise.all([a.close(), b.close()]);
+  }
+});
 test('T08/T14: close interrupts a stalled TLS handshake and waits for socket drop', async () => {
   const sockets = new Set();
   const server = net.createServer((socket) => {

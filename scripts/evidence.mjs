@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { artifactIdentity } from './artifact-identity.mjs';
+import { cargoBuild } from './cargo.mjs';
 import { latestChrome } from './profile-catalog.mjs';
 
 const root = 'artifacts/qualification';
+const local = latestChrome({ darwin: 'macos', win32: 'windows' }[process.platform]);
 mkdirSync(root, { recursive: true });
 const commands = [
   ['transport-source', 'pnpm', ['verify:transport']],
@@ -25,7 +27,7 @@ const commands = [
   ['bun', 'pnpm', ['test:bun']],
   ['runtime-matrix', 'node', ['scripts/runtime-matrix.mjs']],
   ['install-matrix', 'node', ['scripts/pack-check.mjs']],
-  ['reference', 'pnpm', ['test:profile:reference']],
+  ['reference', 'pnpm', ['test:profile:reference', '--profile', local.name]],
 ];
 const results = [];
 const identity = await artifactIdentity();
@@ -34,6 +36,7 @@ for (const [id, bin, args] of commands) {
   console.log(`Checking ${id}`);
   const result = await new Promise((resolve) => {
     const p = spawn(bin, args, {
+      env: cargoBuild().env,
       stdio: ['ignore', 'pipe', 'pipe'],
       shell: process.platform === 'win32' && bin === 'pnpm',
     });
@@ -74,7 +77,11 @@ for (const [id, bin, args] of commands) {
   }
 }
 assert.deepEqual(await artifactIdentity(), identity, 'Artifacts changed during qualification');
-const profile = JSON.parse(readFileSync(`${root}/${latestChrome().name}/report.json`, 'utf8'));
+const last = JSON.parse(readFileSync(`${local.qualification}/last-attempt.json`, 'utf8'));
+assert.equal(results.find((r) => r.id === 'reference').status, 0);
+assert.equal(last.status, 'matched');
+const profile = JSON.parse(readFileSync(`${local.qualification}/report.json`, 'utf8'));
+assert.equal(profile.runId, last.runId, 'Stale profile qualification evidence');
 assert.equal(profile.nativeSha256, identity.nativeSha256);
 assert.equal(profile.javascriptSha256, identity.javascriptSha256);
 writeFileSync(

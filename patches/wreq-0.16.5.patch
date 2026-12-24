@@ -59,9 +59,9 @@
 +        self.config.retry_canceled_requests = enabled;
 +        self
 +    }
- 
+
      // Proxy options
- 
+
 @@ -1046,6 +1059,12 @@ impl ClientBuilder {
          self.config.connection_verbose = verbose;
          self
@@ -72,9 +72,9 @@
 +        self.config.socket_observer = Some(observer);
 +        self
 +    }
- 
+
      // HTTP options
- 
+
 --- a/src/client/layer/client.rs
 +++ b/src/client/layer/client.rs
 @@ -69,6 +69,7 @@ pub(crate) struct HttpClient<C, B> {
@@ -85,7 +85,18 @@
      set_host: bool,
      ver: Ver,
  }
-@@ -443,7 +444,14 @@ where
+@@ -193,7 +194,9 @@ where
+                 this.h2_builder = this.h2_builder.options(opts);
+             }
+
+-            ConnectionDescriptor::new(uri, group, proxy, version, tls_options, socket_bind_options)
++            let mut descriptor = ConnectionDescriptor::new(uri, group, proxy, version, tls_options, socket_bind_options);
++            descriptor.dial_observer = req.extensions_mut().remove();
++            descriptor
+         };
+
+         Box::pin(this.send_request(req, descriptor).map_err(Into::into))
+@@ -443,7 +446,14 @@ where
                          });
                      // An execute error here isn't important, we're just trying
                      // to prevent a waste of a socket...
@@ -101,9 +112,9 @@
                  }
                  Ok(checked_out)
              }
-@@ -819,11 +827,20 @@ pub struct Builder {
+@@ -819,11 +829,20 @@ pub struct Builder {
  // ===== impl Builder =====
- 
+
  impl Builder {
 +    pub(crate) fn retry_canceled_requests(mut self, enabled: bool) -> Self {
 +        self.config.retry_canceled_requests = enabled;
@@ -135,37 +146,57 @@
  use tower::{
 --- a/src/conn/connector.rs
 +++ b/src/conn/connector.rs
-@@ -481,7 +481,8 @@ impl TransportConnector {
+@@ -481,7 +481,9 @@ impl TransportConnector {
          }
      }
- 
+
 -    async fn connect_auto(self, req: ConnectionDescriptor) -> Result<Conn, BoxError> {
 +    async fn connect_auto(mut self, req: ConnectionDescriptor) -> Result<Conn, BoxError> {
 +        self.http.set_connection_origin(req.uri().clone());
++        self.http.set_dial_observer(req.dial_observer.clone());
          debug!("starting new connection: {:?}", req.uri());
- 
+
          // Determine if a proxy should be used for this request.
+--- a/src/conn/descriptor.rs
++++ b/src/conn/descriptor.rs
+@@ -27,6 +27,7 @@ pub(crate) struct ConnectionId(Arc<(Group, AtomicU64)>);
+ #[must_use]
+ #[derive(Clone)]
+ pub(crate) struct ConnectionDescriptor {
++    pub(crate) dial_observer: Option<Arc<dyn crate::socket::DialObserver>>,
+     uri: Uri,
+     version: Option<Version>,
+     proxy: Option<Matcher>,
+@@ -91,6 +92,7 @@ impl ConnectionDescriptor {
+         };
+
+         ConnectionDescriptor {
++            dial_observer: None,
+             uri,
+             proxy,
+             version,
 --- a/src/conn/http.rs
 +++ b/src/conn/http.rs
 @@ -26,7 +26,7 @@ static INVALID_NOT_HTTP: &str = "invalid URI, scheme is not http";
  static INVALID_MISSING_SCHEME: &str = "invalid URI, scheme is missing";
  static INVALID_MISSING_HOST: &str = "invalid URI, host is missing";
- 
+
 -type ConnectResult<S> = Result<<S as TcpConnector>::Connection, ConnectError>;
 +type ConnectResult<S> = Result<crate::socket::Observed<<S as TcpConnector>::Connection>, ConnectError>;
  type BoxConnecting<S> = Pin<Box<dyn Future<Output = ConnectResult<S>> + Send>>;
- 
+
  /// A trait for configuring HTTP transport options on a [`Service<Uri>`] connector.
-@@ -166,6 +166,8 @@ impl<R, S> HttpConnector<R, S> {
+@@ -166,6 +166,9 @@ impl<R, S> HttpConnector<R, S> {
                  tcp_user_timeout: None,
                  tcp_keepalive: TcpKeepaliveOptions::default(),
                  socket_bind: SocketBindOptions::default(),
 +                socket_observer: None,
++                dial_observer: None,
 +                connection_origin: None,
              }),
              resolver,
              connector,
-@@ -178,6 +180,12 @@ impl<R, S> HttpConnector<R, S> {
+@@ -178,6 +181,15 @@ impl<R, S> HttpConnector<R, S> {
          // clones.
          Arc::make_mut(&mut self.options)
      }
@@ -175,10 +206,13 @@
 +    pub(crate) fn set_connection_origin(&mut self, origin: Uri) {
 +        self.config_mut().connection_origin = Some(origin);
 +    }
++    pub(crate) fn set_dial_observer(&mut self, observer: Option<Arc<dyn crate::socket::DialObserver>>) {
++        self.config_mut().dial_observer = observer;
++    }
  }
- 
+
  impl<R, S> HttpConnect for HttpConnector<R, S>
-@@ -349,7 +357,7 @@ where
+@@ -349,7 +361,7 @@ where
      S: TcpConnector,
      S::TcpStream: From<socket2::Socket>,
  {
@@ -186,17 +220,24 @@
 +    type Response = crate::socket::Observed<S::Connection>;
      type Error = ConnectError;
      type Future = HttpConnecting<R, S>;
- 
-@@ -360,6 +368,9 @@ where
- 
+
+@@ -360,10 +372,16 @@ where
+
      fn call(&mut self, dst: Uri) -> Self::Future {
          let mut this = self.clone();
 +        if this.options.connection_origin.is_none() {
 +            this.set_connection_origin(dst.clone());
 +        }
- 
+
          let fut = async move {
              let options = &this.options;
+
++            if let Some(observer) = &options.dial_observer {
++                observer.check_connect().map_err(ConnectError::tcp)?;
++            }
+             let (host, port) = get_host_port(options, &dst)?;
+             let host = crate::util::strip_ipv6_brackets(host);
+
 --- a/src/conn/net/tcp.rs
 +++ b/src/conn/net/tcp.rs
 @@ -31,10 +31,12 @@ use std::{
@@ -205,11 +246,11 @@
      time::Duration,
 +    sync::Arc,
  };
- 
+
  use futures_util::future::Either;
  use socket2::TcpKeepalive;
 +use crate::socket::{Observed, ReservationGroup, SocketObserver};
- 
+
  use crate::{
      conn::{Connection, net::SocketBindOptions},
 @@ -89,6 +91,8 @@ struct ConnectingTcpRemote<S: TcpConnector> {
@@ -219,7 +260,7 @@
 +    /// Shared by the preferred and fallback remotes of one logical connect.
 +    reservation: Arc<ReservationGroup>,
  }
- 
+
  /// Schedules staggered connection attempts for a resolved address list.
 @@ -110,7 +114,7 @@ struct ConnectingTcpState<S: TcpConnector> {
  struct ConnectingTcpAttempt<S: TcpConnector> {
@@ -228,7 +269,7 @@
 -    future: S::Future,
 +    future: BoxConnecting<Observed<S::Connection>, ConnectError>,
  }
- 
+
  /// An event that advances the address race.
 @@ -125,6 +129,7 @@ where
      S::TcpStream: From<socket2::Socket>,
@@ -272,7 +313,7 @@
              }
 @@ -169,7 +178,7 @@ where
      }
- 
+
      /// Connects through the sequential fast path or the staggered address race.
 -    pub(crate) async fn connect(self, config: &TcpOptions) -> Result<S::Connection, ConnectError> {
 +    pub(crate) async fn connect(self, config: &TcpOptions) -> Result<Observed<S::Connection>, ConnectError> {
@@ -297,7 +338,7 @@
 +            reservation,
          }
      }
- 
+
 @@ -198,14 +213,14 @@ where
      fn connect_next(
          &mut self,
@@ -309,7 +350,7 @@
 -        Some((addr, connect(&addr, config, &self.connector)))
 +        Some((addr, connect(&addr, config, &self.connector, &self.reservation)))
      }
- 
+
      /// Tries this address list sequentially under one shared deadline.
 -    async fn connect(mut self, config: &TcpOptions) -> Result<S::Connection, ConnectError> {
 +    async fn connect(mut self, config: &TcpOptions) -> Result<Observed<S::Connection>, ConnectError> {
@@ -318,22 +359,22 @@
              .map(|duration| self.connector.sleep(duration));
 @@ -213,12 +228,12 @@ where
      }
- 
+
      /// Tries addresses in resolver order until one connects.
 -    async fn connect_inner(&mut self, config: &TcpOptions) -> Result<S::Connection, ConnectError> {
 +    async fn connect_inner(&mut self, config: &TcpOptions) -> Result<Observed<S::Connection>, ConnectError> {
          let mut first_error = None;
- 
+
          while let Some((addr, result)) = self.connect_next(config) {
              let result = match result {
 -                Ok(future) => future.await.map_err(ConnectError::tcp),
 +                Ok(future) => future.await,
                  Err(error) => Err(error),
              };
- 
+
 @@ -336,7 +351,7 @@ where
      }
- 
+
      /// Polls every active attempt and reports failure only when none remain.
 -    fn poll_attempts(&mut self, cx: &mut Context<'_>) -> Poll<TcpEvent<S::Connection>> {
 +    fn poll_attempts(&mut self, cx: &mut Context<'_>) -> Poll<TcpEvent<Observed<S::Connection>>> {
@@ -351,7 +392,7 @@
                              failed = true;
 @@ -392,7 +407,7 @@ where
      }
- 
+
      /// Runs the complete address race under one shared deadline.
 -    async fn connect(mut self, config: &TcpOptions) -> Result<S::Connection, ConnectError> {
 +    async fn connect(mut self, config: &TcpOptions) -> Result<Observed<S::Connection>, ConnectError> {
@@ -360,14 +401,14 @@
          let timeout = self
 @@ -403,7 +418,7 @@ where
      }
- 
+
      /// Drives staggered attempts until one connects or all addresses are exhausted.
 -    async fn connect_inner(&mut self, config: &TcpOptions) -> Result<S::Connection, ConnectError> {
 +    async fn connect_inner(&mut self, config: &TcpOptions) -> Result<Observed<S::Connection>, ConnectError> {
          loop {
              if self.attempts.is_empty() && !self.launch_next(config) {
                  return Err(self.take_error());
-@@ -492,6 +507,37 @@ fn connect<S: TcpConnector>(
+@@ -492,6 +507,42 @@ fn connect<S: TcpConnector>(
      addr: &SocketAddr,
      config: &TcpOptions,
      connector: &S,
@@ -386,6 +427,10 @@
 +        } else { None };
 +        // Lease is declared before the socket future, so cancellation drops
 +        // its raw socket before returning the reservation.
++        let started = if let Some(observer) = &config.dial_observer {
++            observer.connecting().map_err(ConnectError::tcp)?;
++            Some((observer, std::time::Instant::now()))
++        } else { None };
 +        let mut future = connect_socket(&addr, &config, &connector)?;
 +        let inner = std::future::poll_fn(|cx| {
 +            if lease.as_ref().is_some_and(|l| l.poll_closed(cx, false).is_ready()) {
@@ -394,6 +439,7 @@
 +            Pin::new(&mut future).poll(cx).map_err(ConnectError::tcp)
 +        }).await?;
 +        if let Some(lease) = &lease { lease.established(); }
++        if let Some((observer, start)) = started { observer.connected(start.elapsed()); }
 +        Ok(Observed { inner, lease })
 +    }))
 +}
@@ -405,28 +451,39 @@
  ) -> Result<S::Future, ConnectError>
  where
      S::TcpStream: From<socket2::Socket>,
-@@ -699,6 +745,8 @@ impl StdError for ConnectError {
- 
+@@ -635,7 +686,7 @@ impl ConnectError {
+     }
+
+     /// Wraps an error produced while opening a TCP connection.
+-    fn tcp<E>(cause: E) -> ConnectError
++    pub(crate) fn tcp<E>(cause: E) -> ConnectError
+     where
+         E: Into<BoxError>,
+     {
+@@ -699,6 +750,9 @@ impl StdError for ConnectError {
+
  #[derive(Clone)]
  pub(crate) struct TcpOptions {
++    pub dial_observer: Option<Arc<dyn crate::socket::DialObserver>>,
 +    pub socket_observer: Option<Arc<dyn SocketObserver>>,
 +    pub connection_origin: Option<http::Uri>,
      pub enforce_http: bool,
      pub connect_timeout: Option<Duration>,
      pub happy_eyeballs_timeout: Option<Duration>,
-@@ -889,6 +937,8 @@ mod tests {
+@@ -889,6 +943,9 @@ mod tests {
          connect_timeout: Option<Duration>,
      ) -> TcpOptions {
          TcpOptions {
 +            socket_observer: None,
++            dial_observer: None,
 +            connection_origin: None,
              enforce_http: false,
              connect_timeout,
              happy_eyeballs_timeout,
-@@ -912,6 +962,82 @@ mod tests {
+@@ -912,6 +969,82 @@ mod tests {
          (Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, last), 443).into()
      }
- 
+
 +    struct SemaphoreObserver {
 +        semaphore: Arc<::tokio::sync::Semaphore>,
 +        reservations: Arc<std::sync::atomic::AtomicUsize>,
@@ -514,11 +571,11 @@
  pub mod retry;
 +pub mod socket;
  pub mod tls;
- 
+
  #[cfg(feature = "multipart")]
 --- /dev/null
 +++ b/src/socket.rs
-@@ -0,0 +1,307 @@
+@@ -0,0 +1,322 @@
 +//! Optional native TCP lifetime hooks. No hook is installed by default.
 +use crate::conn::{Connected, Connection, TlsInfoFactory};
 +use std::{
@@ -533,6 +590,21 @@
 +    task::{Context, Poll},
 +};
 +use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
++
++/// Optional HTTP request extension (as `Arc<dyn DialObserver>`). Observes
++/// individual TCP address attempts, including Happy Eyeballs candidates.
++/// It travels with a connect, never with the pooled socket or its pool key.
++pub trait DialObserver: Send + Sync + 'static {
++    /// Check the budget before DNS or reserving capacity can evict an idle
++    /// connection. This is a preflight only and never consumes an attempt.
++    fn check_connect(&self) -> Result<(), Box<dyn StdError + Send + Sync>> {
++        Ok(())
++    }
++    /// Called after capacity is granted and before the socket is created.
++    fn connecting(&self) -> Result<(), Box<dyn StdError + Send + Sync>>;
++    /// A candidate completed its TCP handshake. TLS may still be pending.
++    fn connected(&self, elapsed: std::time::Duration);
++}
 +
 +/// A reservation acquired before creating the TCP socket of one logical
 +/// connect. Happy Eyeballs candidates of that connect share it (see
@@ -831,7 +903,7 @@
 @@ -205,6 +205,13 @@ pub struct TlsOptions {
      /// **Default:** `None` (implementation default)
      pub grease_enabled: Option<bool>,
- 
+
 +    /// Include a GREASE value in signature_algorithms (upstream cd76bcdf).
 +    pub grease_sigalgs_enabled: Option<bool>,
 +
@@ -868,12 +940,12 @@
      key_shares: Option<Cow<'static, [KeyShare]>>,
 -    random_aes_hw_override: bool,
  }
- 
+
  /// A Connector using BoringSSL to support `http` and `https` schemes.
 @@ -146,12 +145,6 @@ impl TlsConnector {
          // Set ECH grease
          cfg.set_enable_ech_grease(self.settings.enable_ech_grease);
- 
+
 -        // Set random AES hardware override
 -        if self.settings.random_aes_hw_override {
 -            let random = (crate::util::fast_random() & 1) == 0;
@@ -890,12 +962,12 @@
 -                cfg.add_application_settings(alps.0)?;
 +                cfg.add_application_settings(alps.0, None)?;
              }
- 
+
              // By default, the new endpoint is used.
 @@ -338,6 +331,12 @@ impl TlsConnectorBuilder {
              .set_cert_verification(self.cert_verification)
              .set_cert_compressors(opts.certificate_compressors.as_deref())?;
- 
+
 +        // Backported from wreq cd76bcdf1307153de289d34e072528bdf0510a3b.
 +        if let Some(ids) = opts.trust_anchors.as_deref() {
 +            connector.set_requested_trust_anchors(ids).map_err(Error::tls)?;
@@ -904,11 +976,11 @@
 +
          // Set minimum TLS version
          set_option_inner_try!(min_tls_version, connector, set_min_proto_version);
- 
+
 @@ -394,16 +393,30 @@ impl TlsConnectorBuilder {
          // Set TLS signature algorithms list
          set_option_ref_try!(opts, sigalgs_list, connector, set_sigalgs_list);
- 
+
 -        // Set TLS prreserve TLS 1.3 cipher list order
 -        set_option!(
 -            opts,
@@ -943,13 +1015,13 @@
 +                    .map_err(Error::tls)?;
 +            }
 +        }
- 
+
          // Set TLS delegated credentials
          set_option_ref_try!(
 @@ -416,9 +429,6 @@ impl TlsConnectorBuilder {
          // Set TLS record size limit
          set_option!(opts, record_size_limit, connector, set_record_size_limit);
- 
+
 -        // Set TLS aes hardware override
 -        set_option!(opts, aes_hw_override, connector, set_aes_hw_override);
 -
@@ -962,14 +1034,14 @@
              key_shares: opts.key_shares.clone(),
 -            random_aes_hw_override: opts.random_aes_hw_override,
          };
- 
+
          // If the session cache is disabled, we don't need to set up any callbacks.
 --- a/src/util.rs
 +++ b/src/util.rs
 @@ -36,6 +36,7 @@ where
      header
  }
- 
+
 +#[allow(dead_code)] // Only multipart and verbose features use it.
  pub(crate) fn fast_random() -> u64 {
      use std::{

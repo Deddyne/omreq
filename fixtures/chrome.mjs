@@ -3,7 +3,8 @@ import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { browserIdentity } from './navigation-pair.mjs';
 
 /** Canonical Chrome HTTP/1.1 header order and casing across navigation, reload, form POST, and CORS fetch. */
 export const CHROME_HTTP1_HEADER_ORDER = [
@@ -39,9 +40,11 @@ export const CHROME_HTTP1_HEADER_ORDER = [
   'Cookie',
 ];
 
-export function chromeExecutable() {
-  if (process.env.CHROME_PATH && existsSync(process.env.CHROME_PATH))
-    return process.env.CHROME_PATH;
+export function chromeExecutable(override = process.env.CHROME_PATH) {
+  if (override) {
+    if (!existsSync(override)) throw Error('CHROME_PATH does not point to an installed browser');
+    return override;
+  }
   if (process.platform === 'darwin')
     return '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
   if (process.platform === 'win32') {
@@ -64,27 +67,33 @@ export function chromeExecutable() {
   throw Error(`No supported Chrome binary found on ${process.platform}`);
 }
 
-export function installedChromeVersion() {
-  if (process.platform === 'darwin')
-    return execFileSync(
-      'defaults',
-      ['read', '/Applications/Google Chrome.app/Contents/Info', 'CFBundleShortVersionString'],
-      { encoding: 'utf8' },
-    ).trim();
-  if (process.platform === 'win32') {
-    const exe = chromeExecutable();
-    return execFileSync(
-      'powershell.exe',
-      [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        `(Get-Item -LiteralPath '${exe.replaceAll("'", "''")}').VersionInfo.ProductVersion`,
-      ],
-      { encoding: 'utf8' },
-    ).trim();
-  }
-  throw Error(`Reading installed Chrome version is unsupported on ${process.platform}`);
+export function installedChromeIdentity(exe = chromeExecutable()) {
+  let version, productName;
+  if (process.platform === 'darwin') {
+    const plist = join(dirname(exe), '..', 'Info');
+    const read = (key) =>
+      execFileSync('defaults', ['read', plist, key], { encoding: 'utf8' }).trim();
+    version = read('CFBundleShortVersionString');
+    productName = read('CFBundleName');
+  } else if (process.platform === 'win32') {
+    const metadata = JSON.parse(
+      execFileSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          `(Get-Item -LiteralPath '${exe.replaceAll("'", "''")}').VersionInfo | Select-Object ProductVersion,ProductName | ConvertTo-Json -Compress`,
+        ],
+        { encoding: 'utf8' },
+      ),
+    );
+    version = metadata.ProductVersion;
+    productName = metadata.ProductName;
+  } else throw Error(`Reading installed Chrome version is unsupported on ${process.platform}`);
+  if (!productName || !/^\d+\.\d+\.\d+\.\d+$/.test(version))
+    throw Error('Missing browser product name or version');
+  return browserIdentity(`Chrome/${version}`, process.platform, process.arch, productName);
 }
 
 export async function launchReferenceChrome({
@@ -93,6 +102,10 @@ export async function launchReferenceChrome({
   language = 'en-US,en',
   extraArgs = [],
 } = {}) {
+  const exe = chromeExecutable();
+  const installed = ['win32', 'darwin'].includes(process.platform)
+    ? installedChromeIdentity(exe)
+    : undefined;
   const dir = await mkdtemp(join(tmpdir(), 'omreq-reference-cdp-'));
   const windows = process.platform === 'win32';
   const args = [
@@ -113,7 +126,7 @@ export async function launchReferenceChrome({
     'about:blank',
   ];
   const child = spawn(
-    chromeExecutable(),
+    exe,
     args,
     windows
       ? { stdio: ['ignore', 'ignore', 'pipe'] }
@@ -243,6 +256,12 @@ export async function launchReferenceChrome({
   await send('Page.enable', {}, sessionId);
   return {
     version,
+    identity: browserIdentity(
+      version.product,
+      process.platform,
+      process.arch,
+      installed?.productName,
+    ),
     async navigate(url) {
       const loaded = waitForNavigation(url, sessionId);
       const result = await send('Page.navigate', { url }, sessionId);

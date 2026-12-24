@@ -4,6 +4,7 @@ import {
   type ErrorPhase,
   type HeadersMode,
   type HttpVersion,
+  type RequestDiagnostics,
   type StandardSchemaV1,
 } from '../packages/omreq/dist/index.js';
 import {
@@ -20,6 +21,18 @@ const schema: StandardSchemaV1<unknown, { id: number }> = {
 };
 async function checkPublicTypes() {
   const client = createClient();
+  const observed = createClient({ diagnostics: true });
+  createClient({ maxConnectAttempts: 1, maxExtraHttpAttempts: 0 });
+  await client.get('https://example.invalid', { maxConnectAttempts: 0 });
+  // @ts-expect-error Attempt limits are numeric.
+  createClient({ maxExtraHttpAttempts: '0' });
+  const info: RequestDiagnostics | undefined = (await observed.get('https://example.invalid', { diagnostics: false })).diagnostics;
+  // @ts-expect-error Diagnostics are immutable.
+  if (info) info.protocols.push('http1');
+  // @ts-expect-error Timing snapshots are immutable.
+  if (info) info.timings.queueMs = 0;
+  // @ts-expect-error Diagnostics must be a boolean.
+  createClient({ diagnostics: 'verbose' });
   const limits = client.getStats();
   const active: number = limits.activeOperations;
   const connections: number | null = limits.connections;
@@ -124,6 +137,8 @@ async function checkPublicTypes() {
     decompress: true,
   });
   const exported: readonly CookieRecord[] = await configured.cookies.exportAll();
+  const encoding: 'latin1' | undefined = exported[0]?.encoding;
+  void encoding;
   await configured.cookies.importCookies(exported);
   await configured.evictIdleConnections();
   // @ts-expect-error headersMode must be 'merge' or 'replace'.

@@ -4,12 +4,12 @@
 //   node scripts/upstream-check.mjs
 //
 // Prints (and with GITHUB_OUTPUT, writes) `updates`: one entry per pull request to try, each
-// with the upgrade-vendor.mjs arguments, and `chrome`: the new Chrome major, if any. With
+// with the upgrade-vendor.mjs arguments, and `chrome`: new Chrome majors by platform. With
 // GH_TOKEN set it leaves out updates that already have an open pull request, an open issue
 // from a run on the same commit, or a declined pull request (UPSTREAM_RETRY=true retries those).
 import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
-import { latestChrome } from './profile-catalog.mjs';
+import { captureIssues, chromeReleases } from './chrome-releases.mjs';
 import {
   compareVersions,
   crateVersions,
@@ -69,22 +69,8 @@ const updates = [...units.values()].map((unit) => {
   };
 });
 
-const versions = (
-  await (
-    await fetchOk(
-      'https://versionhistory.googleapis.com/v1/chrome/platforms/mac/channels/stable/versions?pageSize=20',
-    )
-  ).json()
-).versions.map((v) => v.version);
-const stable = versions.sort((a, b) => {
-  const [x, y] = [a, b].map((v) => v.split('.').map(Number));
-  return x.reduce((r, n, i) => r || n - y[i], 0);
-})[versions.length - 1];
-const profile = latestChrome();
-const chrome =
-  Number(stable.split('.')[0]) > profile.major
-    ? { major: Number(stable.split('.')[0]), version: stable, profile: profile.major }
-    : null;
+const channels = await chromeReleases(fetchOk);
+const chrome = captureIssues(channels);
 
 // Leave out what is already waiting for review or already failed on this commit.
 let pending = updates;
@@ -127,9 +113,11 @@ if (process.env.GH_TOKEN) {
   });
 }
 
-console.log(JSON.stringify({ updates, pending: pending.map((u) => u.id), chrome }, null, 2));
+console.log(
+  JSON.stringify({ updates, pending: pending.map((u) => u.id), channels, chrome }, null, 2),
+);
 if (process.env.GITHUB_OUTPUT)
   appendFileSync(
     process.env.GITHUB_OUTPUT,
-    `updates=${JSON.stringify(pending)}\nchrome=${chrome ? JSON.stringify(chrome) : ''}\n`,
+    `updates=${JSON.stringify(pending)}\nchrome=${chrome.length ? JSON.stringify(chrome) : ''}\n`,
   );

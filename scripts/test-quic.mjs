@@ -2,6 +2,7 @@
 // backports) on a verified copy, so its development lockfile does not touch the workspace.
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, cpSync, rmSync } from 'node:fs';
+import { cargoBuild } from './cargo.mjs';
 
 execFileSync(process.execPath, ['scripts/verify-transport.mjs'], { stdio: 'inherit' });
 const destination = 'artifacts/upstream-quic-proto';
@@ -19,6 +20,6 @@ execFileSync(
     '--target-dir',
     'target/upstream-quic-proto',
   ],
-  { stdio: 'inherit' },
+  { stdio: 'inherit', env: cargoBuild().env },
 );
 execFileSync(process.execPath, ['scripts/verify-transport.mjs'], { stdio: 'inherit' });

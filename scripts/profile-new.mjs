@@ -1,7 +1,8 @@
-// Creates a bundled profile for the Chrome installed on this Mac and qualifies it.
+// Captures a candidate on Windows or macOS. Only a fully qualified candidate is bundled.
 //
 //   pnpm profile:new            capture, write profiles/chrome-<major>-macos.json, qualify
 //   pnpm profile:new --force    replace an existing profile for that major version
+//   pnpm profile:new --dry-run  qualify a local candidate without publishing it
 //
 // Chrome is driven against local fixtures (no network). The newest bundled profile
 // is the starting point; what Chrome changes between releases is taken from the
@@ -11,10 +12,10 @@
 // difference, edit transport.tls by hand and run `pnpm profile:qualify`.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import {
   CHROME_HTTP1_HEADER_ORDER,
-  installedChromeVersion,
+  installedChromeIdentity,
   launchReferenceChrome,
 } from '../fixtures/chrome.mjs';
 import { http2WireFixture } from '../fixtures/http2-wire.mjs';
@@ -22,7 +23,11 @@ import { parseProfile } from '../packages/omreq/dist/index.mjs';
 import { latestChrome } from './profile-catalog.mjs';
 
 const force = process.argv.includes('--force');
-const version = installedChromeVersion();
+const dryRun = process.argv.includes('--dry-run');
+const installed = installedChromeIdentity();
+if (installed.family !== 'chrome')
+  throw Error(`Expected Google Chrome, found ${installed.productName} ${installed.version}`);
+const { version } = installed;
 const major = Number(version.split('.')[0]);
 const platform =
   process.platform === 'darwin' ? 'macos' : process.platform === 'win32' ? 'windows' : null;
@@ -31,7 +36,8 @@ const architecture = process.arch;
 const name = platform === 'macos' ? `chrome${major}` : `chrome${major}-win`;
 const path = `profiles/chrome-${major}-${platform}.json`;
 const base = latestChrome(platform) ?? latestChrome();
-if (existsSync(path) && !force) throw Error(`${path} exists; pass --force to replace it`);
+if (existsSync(path) && !force && !dryRun)
+  throw Error(`${path} exists; pass --force to replace it`);
 if (base.platform === platform && base.major > major)
   throw Error(`Installed Chrome ${version} is older than ${base.name}`);
 console.log(`Chrome ${version} (${platform}-${architecture}): creating ${name} from ${base.name}`);
@@ -43,6 +49,8 @@ async function captureChrome(protocol) {
   try {
     fixture.label('chrome');
     browser = await launchReferenceChrome({ spki: fixture.spki, headless: false });
+    if (browser.identity.family !== installed.family || browser.identity.version !== version)
+      throw Error('Chrome product or version changed during capture');
     await browser.navigate(`${fixture.url}/probe`);
     await browser.navigate(`${fixture.url}/probe?reuse=1`);
     const request = fixture.requests.find((r) => r.path === '/probe');
@@ -105,12 +113,15 @@ profile.transport.http1.headerOrder = mergedH1;
 
 const osLabel = platform === 'macos' ? 'macOS' : 'Windows';
 profile.provenance = {
-  source: `Headed Chrome ${version} on ${osLabel} ${architecture}, en-US document navigation; TLS, HTTP/1, HTTP/2 and HTTP/3 bytes verified against live capture`,
+  source: `Headed Chrome ${version} on ${osLabel} ${architecture}, en-US document navigation against local fixtures`,
   date: new Date().toISOString().slice(0, 10),
 };
 parseProfile(JSON.stringify(profile));
-await writeFile(path, `${JSON.stringify(profile, null, 2)}\n`);
-console.log(`Wrote ${path}`);
+const out = `artifacts/qualification/${name}-candidate`;
+await mkdir(out, { recursive: true });
+const candidate = `${out}/candidate.json`;
+await writeFile(candidate, `${JSON.stringify(profile, null, 2)}\n`);
+console.log(`Wrote ${candidate}`);
 const changed = (a, b) => JSON.stringify(a) !== JSON.stringify(b);
 const previous = JSON.parse(await readFile(base.path, 'utf8'));
 for (const [label, a, b] of [
@@ -124,14 +135,24 @@ for (const [label, a, b] of [
 // on success the captures become the regression references for `pnpm test`.
 const qualify = spawnSync(
   'node',
-  ['scripts/qualify-profile.mjs', '--profile', name, '--write-references'],
+  [
+    'scripts/qualify-profile.mjs',
+    '--profile',
+    name,
+    '--candidate',
+    ...(dryRun ? [] : ['--write-references']),
+  ],
   { stdio: 'inherit' },
 );
 if (qualify.status !== 0) {
   console.error(
-    `\n${path} was written but does not match Chrome yet. Fix the reported part and run:\n  pnpm profile:qualify --profile ${name} --write-references`,
+    `\nInspect ${candidate} and the qualification report. To retry:\n  pnpm profile:qualify --profile ${name} --candidate${dryRun ? '' : ' --write-references'}`,
   );
   process.exit(1);
+}
+if (dryRun) {
+  console.log(`Qualified local candidate ${candidate}. Bundled profiles and references unchanged.`);
+  process.exit(0);
 }
 execFileSync('pnpm', ['generate'], { stdio: 'inherit', shell: process.platform === 'win32' });
 console.log(

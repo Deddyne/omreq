@@ -98,7 +98,7 @@ if (flags.has('--check')) {
     const [a, b] = [current.split('\n'), notices.split('\n')];
     const line = a.findIndex((l, i) => l !== b[i]);
     throw Error(
-      `Stale generated notices: THIRD_PARTY_NOTICES.md line ${line + 1}\n` +
+      `Stale THIRD_PARTY_NOTICES.md at line ${line + 1}. Run pnpm deps:refresh and include the result with the dependency update.\n` +
         `  committed: ${JSON.stringify(a[line])}\n  generated: ${JSON.stringify(b[line])}`,
     );
   }

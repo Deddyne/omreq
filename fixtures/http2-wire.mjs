@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import tls from 'node:tls';
 import { parseClientHello } from './clienthello.mjs';
+import { openssl } from './openssl.mjs';
 export async function http2WireFixture({
   protocol = 'h2',
   closeResponses = false,
@@ -21,7 +22,7 @@ export async function http2WireFixture({
     '[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=localhost\n[ext]\nsubjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,digitalSignature,keyCertSign\nextendedKeyUsage=serverAuth\n',
   );
   execFileSync(
-    'openssl',
+    openssl(),
     [
       'req',
       '-x509',
@@ -41,7 +42,7 @@ export async function http2WireFixture({
   );
   const ca = readFileSync(join(dir, 'cert.pem'), 'utf8'),
     key = readFileSync(join(dir, 'key.pem'));
-  const publicPem = execFileSync('openssl', [
+  const publicPem = execFileSync(openssl(), [
     'x509',
     '-in',
     join(dir, 'cert.pem'),

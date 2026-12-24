@@ -247,18 +247,46 @@ When Chrome updates, install it on macOS or Windows and run:
 pnpm profile:new
 ```
 
-The script drives the installed Chrome against local fixtures (no network), takes
-its request headers, HTTP/2 SETTINGS, window, priority and header order, and writes
-`profiles/chrome-<major>-macos.json` or `profiles/chrome-<major>-windows.json`
-starting from the previous version. It then compares the new profile with that Chrome
-byte for byte: 16 TLS first flights, HTTP/2, HTTP/3 and HTTP/1 on Node and Bun, and
-TLS 1.2/1.3 resumption. On a match the captures are saved to
-`fixtures/references/<name>/` and become regression tests, `pnpm generate` registers
-the name, and `chrome` points to the newest version.
+The script uses local fixtures and builds a candidate under
+`artifacts/qualification/<name>-candidate/`. To test the installed browser
+without updating any bundled files, use `pnpm profile:new --dry-run`. The normal
+command promotes a new candidate only after a complete match. Replacing an
+existing profile for the same major requires `pnpm profile:new --force`.
 
-If TLS changed, the script stops and names the report to look at. Update
-`transport.tls` by hand, then rerun only the check:
+The comparison covers 16 TLS first flights, HTTP/1, HTTP/2 and HTTP/3 (when
+enabled) on Node and Bun, and TLS 1.2/1.3 resumption. New captures in
+`fixtures/references/<name>/` include both HTTP/1 requests. Offline tests replace
+only the loopback port in the Host lines. Older captures without this vector
+continue to use the header and connection tests until the next live capture.
+
+`last-attempt.json` records the most recent attempt separately from a successful
+`report.json`. An exact Chrome build, platform and architecture are required.
+Each navigation report records the connection ID per path. Two HTTP/1 requests
+can be compared across connections. HTTP/2 and HTTP/3 require both requests on
+one connection for the reuse check. A split or missing pair is `incomplete`.
+The first request can still be compared. A byte difference is `mismatch`.
+`different_browser` preserves the byte comparison without qualifying the target.
+On Windows and macOS the scripts also read the product name from the selected
+executable or application bundle. Chrome for Testing and Chromium can report
+the same version as desktop Chrome with different TLS extensions and request
+headers. They do not qualify a desktop Chrome profile. When `CHROME_PATH` is
+set, a missing executable stops capture instead of using the system default.
+
+Each TLS resumption scenario needs six ordered requests on distinct connections
+for Chrome, Node and Bun, including both fresh and resumed sessions. The
+`resumption[].reuse` arrays record the actual sequence for each client. The
+comparison checks ClientHello structure against Chrome for each kind of
+handshake. The timing of a browser's ticket use can differ. Unused speculative
+connections are retained in the detailed report and excluded from the sequence.
+
+After reviewing an incomplete run or editing the candidate, retry locally.
 
 ```bash
-pnpm profile:qualify --profile chrome159-win --write-references
+pnpm profile:qualify --profile chrome159-win --candidate
 ```
+
+Add `--write-references` to promote the candidate and its regression captures
+after a full match. Run `pnpm generate` afterwards. Omit `--candidate` to check
+an existing bundled profile. Chrome updates are tracked separately for Windows
+x64 and macOS arm64 using active, nonzero rollouts in the
+[Chrome VersionHistory API](https://developer.chrome.com/docs/web-platform/versionhistory/reference).

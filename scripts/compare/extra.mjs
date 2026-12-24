@@ -1,14 +1,14 @@
 // Supplemental audit benchmarks: cold-start breakdown, fetch(undici) comparison, per-client cost.
 
 import { spawn } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
 import http from 'node:http';
+import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { currentTarget } from '../native-target.mjs';
+import { output, root } from './local.mjs';
 
-const ROOT = new URL('../..', import.meta.url).pathname.replace(/\/$/, '');
-const ENTRY = `${ROOT}/packages/omreq/dist/index.mjs`;
-const NATIVE = `${ROOT}/${currentTarget().dir}/omreq.node`;
+const ENTRY = new URL('../../packages/omreq/dist/index.mjs', import.meta.url).href;
+const NATIVE = join(root, currentTarget().dir, 'omreq.node');
 const runtime = process.versions.bun ? 'bun' : 'node';
 const N = Number(process.env.COLD_N ?? 30);
 
@@ -255,5 +255,4 @@ try {
   server.closeAllConnections?.();
   server.close();
 }
-const out = process.env.OUT ?? `/dev/stdout`;
-writeFileSync(out, JSON.stringify(report, null, 2));
+output(report);

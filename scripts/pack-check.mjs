@@ -12,11 +12,21 @@ import {
 } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { fixture } from '../fixtures/server.mjs';
 import { nativeDirs, TARGETS } from './native-target.mjs';
 
 const windows = process.platform === 'win32';
+
+// Windows package managers may be .cmd launchers. Keep absolute checkout
+// and temp paths in cwd/environment, outside the command interpreter.
+function invocation(binary, args) {
+  if (!windows) return [binary, args];
+  if (binary === 'node') return [process.execPath, args];
+  if (!['npm', 'pnpm', 'bun'].includes(binary) || args.some((arg) => !/^[\w./\\:@+-]+$/.test(arg)))
+    throw Error('Unexpected package manager command');
+  return [process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', binary, ...args]];
+}
 
 const packagesDir = resolve('artifacts/packages');
 mkdirSync(packagesDir, { recursive: true });
@@ -28,10 +38,12 @@ const packages = [];
 // Every platform package is served so package managers can resolve (and skip)
 // the optional dependencies of other platforms; only this platform's has a binary.
 for (const dir of [...nativeDirs, 'packages/omreq']) {
-  execFileSync('pnpm', ['--dir', dir, 'pack', '--pack-destination', packagesDir], {
-    stdio: 'pipe',
-    shell: windows,
-  });
+  const [executable, args] = invocation('pnpm', [
+    'pack',
+    '--pack-destination',
+    relative(dir, packagesDir),
+  ]);
+  execFileSync(executable, args, { cwd: dir, stdio: 'pipe' });
   const original = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
   // pnpm names a scoped tarball without '@' and with '-' for '/'.
   const tarball = original.name.replace(/^@/, '').replace('/', '-');
@@ -109,9 +121,9 @@ await once(registry, 'listening');
 const registryUrl = `http://127.0.0.1:${registry.address().port}`;
 async function command(binary, args, options = {}) {
   return await new Promise((resolve, reject) => {
-    const p = spawn(binary, args, {
+    const [executable, argv] = invocation(binary, args);
+    const p = spawn(executable, argv, {
       ...options,
-      shell: windows,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let log = '';
@@ -132,7 +144,8 @@ async function command(binary, args, options = {}) {
 const fixtureServer = await fixture();
 try {
   for (const manager of ['npm', 'pnpm', 'bun']) {
-    const dir = mkdtempSync(join(tmpdir(), `omreq-pack-${manager}-`));
+    // Exercise consumer paths containing spaces on every platform.
+    const dir = mkdtempSync(join(tmpdir(), `omreq pack ${manager}-`));
     try {
       writeFileSync(
         join(dir, 'package.json'),
@@ -168,8 +181,8 @@ try {
       };
       const opts = { cwd: dir, env };
       const version = await command(tool(manager), ['--version'], opts);
-      const install = manager === 'npm' ? ['install'] : manager === 'pnpm' ? ['add'] : ['add'];
-      const flags = manager === 'pnpm' ? ['--store-dir', join(dir, 'pnpm-store')] : [];
+      const install = manager === 'npm' ? ['install'] : ['add'];
+      const flags = manager === 'pnpm' ? ['--store-dir', './pnpm-store'] : [];
       let log = await command(
         tool(manager),
         [
@@ -190,18 +203,15 @@ try {
       const before = registryRequests;
       log += await command(
         tool(manager),
-        [
-          'install',
-          '--offline',
-          '--ignore-scripts',
-          ...(manager === 'pnpm' ? ['--store-dir', join(dir, 'pnpm-store')] : []),
-          '--registry',
-          registryUrl,
-        ],
+        ['install', '--offline', '--ignore-scripts', ...flags, '--registry', registryUrl],
         opts,
       );
       if (registryRequests !== before) throw Error('Offline install contacted the registry');
       log += await command(tool('node'), ['smoke.cjs'], opts);
+      log += await command(tool('bun'), ['smoke.cjs'], opts);
+      const consumer = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+      if (Object.keys(consumer.dependencies ?? {}).join(',') !== 'omreq')
+        throw Error('Consumer manifest must contain only the requested dependency');
       if (existsSync(marker)) throw Error('Consumer installation invoked a compiler');
       writeFileSync(`artifacts/qualification/install-${manager}.log`, log);
       report.push({

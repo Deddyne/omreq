@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createServer } from 'node:net';
 import test from 'node:test';
 import { fixture } from '../fixtures/server.mjs';
 import { createClient } from '../packages/omreq/dist/index.mjs';
@@ -13,6 +15,129 @@ function redirect(res, location, cookies) {
   res.writeHead(307, { location, 'set-cookie': cookies });
   res.end('intermediate body');
 }
+
+test('cookie snapshot: preserves raw header octets through JSON and a second client', async () => {
+  const seen = [];
+  const server = createServer((socket) => {
+    let raw = '';
+    socket.on('data', (chunk) => {
+      raw += chunk.toString('latin1');
+      if (!raw.includes('\r\n\r\n')) return;
+      const set = raw.startsWith('GET /set ')
+        ? 'Set-Cookie: old=caf\xe9; Path=/\r\nSet-Cookie: wide=caf\xc3\xa9; Path=/\r\nSet-Cookie: eq=1=2; Path=/\r\n'
+        : '';
+      if (!set) seen.push(/^cookie: (.*)\r$/im.exec(raw)?.[1]);
+      socket.end(
+        Buffer.from(
+          `HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n${set}\r\n`,
+          'latin1',
+        ),
+      );
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const first = createClient(),
+    second = createClient();
+  try {
+    await (await first.get(`${url}/set`)).bytes();
+    await (await first.get(url)).bytes();
+    const records = JSON.parse(JSON.stringify(await first.cookies.exportAll()));
+    await second.cookies.importCookies(records);
+    await (await second.get(url)).bytes();
+    assert.equal(seen[0], 'old=caf\xe9; wide=caf\xc3\xa9; eq=1=2');
+    assert.equal(seen[1], seen[0]);
+    assert.deepEqual(
+      records.map((r) => r.encoding),
+      ['latin1', undefined, undefined],
+    );
+    assert.deepEqual(await second.cookies.exportAll(), records);
+  } finally {
+    await Promise.all([first.close(), second.close()]);
+    await new Promise((done) => server.close(done));
+  }
+});
+
+test('cookie snapshot: stale input skips a live identity, Set-Cookie still deletes it', async () => {
+  const c = createClient();
+  const url = 'https://localhost/';
+  try {
+    await c.cookies.setCookie('live=current; Path=/', url);
+    const [live] = await c.cookies.exportAll();
+    await c.cookies.importCookies([{ ...live, value: 'old', expiresAt: 1 }]);
+    assert.deepEqual(await c.cookies.exportAll(), [live]);
+    await c.cookies.setCookie('live=; Max-Age=0; Path=/', url);
+    assert.deepEqual(await c.cookies.exportAll(), []);
+  } finally {
+    await c.close();
+  }
+});
+
+test('cookie snapshot: invalid boundaries, encodings and prefixes fail atomically', async () => {
+  const c = createClient();
+  try {
+    await c.cookies.setCookie('original=v=1; Path=/', 'https://example.com/');
+    const [record] = await c.cookies.exportAll();
+    for (const invalid of [
+      { name: 'bad=' },
+      { name: 'n;other' },
+      { value: 'v; other=1' },
+      { name: ' bad' },
+      { name: '', value: '__Http-abc' },
+      { encoding: 'latin1', value: '\u0100' },
+      { encoding: 'latin1', name: '\u0100' },
+      { encoding: 'latin1', value: 'a'.repeat(4096) },
+      { encoding: 'utf16' },
+      { name: '__Http-unsigned', secure: true },
+      { name: '__Host-Http-x', secure: true, httpOnly: true, hostOnly: false },
+    ]) {
+      await assert.rejects(
+        c.cookies.importCookies([
+          { ...record, name: 'partial' },
+          { ...record, ...invalid },
+        ]),
+        { code: 'ERR_INVALID_COOKIE' },
+      );
+      assert.deepEqual(await c.cookies.exportAll(), [record]);
+    }
+    await c.cookies.importCookies([
+      { ...record, name: 'old', encoding: 'latin1', value: '\xe9'.repeat(4093) },
+    ]);
+    assert.equal((await c.cookies.exportAll()).length, 2);
+  } finally {
+    await c.close();
+  }
+});
+
+test('cookie snapshot: HTTP prefixes require Secure and HttpOnly on HTTPS', async () => {
+  const c = createClient();
+  const url = 'https://localhost/';
+  try {
+    for (const line of [
+      '__Http-good=1; Secure; HttpOnly',
+      '__Host-Http-good=1; Path=/; Secure; HttpOnly',
+      '__Host-empty=1; Domain=; Path=/; Secure',
+    ])
+      await c.cookies.setCookie(line, url);
+    for (const line of [
+      '__Http-noSecure=1; HttpOnly',
+      '__http-noHttpOnly=1; Secure',
+      '__Host-Http-X=1; Secure; Path=/',
+      '__Host-Http-X=1; Secure; HttpOnly',
+      '__Host-Http-X=1; Secure; HttpOnly; Domain=localhost; Path=/',
+      '__Host-X=1; Secure; Domain=localhost; Path=/',
+    ])
+      await assert.rejects(c.cookies.setCookie(line, url), { code: 'ERR_INVALID_COOKIE' });
+    const snapshot = await c.cookies.exportAll();
+    assert.equal(snapshot.length, 3);
+    await c.cookies.clear();
+    await c.cookies.importCookies(snapshot);
+    assert.deepEqual(await c.cookies.exportAll(), snapshot);
+  } finally {
+    await c.close();
+  }
+});
 
 test('T06/T12: automatic cookies share the complete request header count and byte limits', async () => {
   const s = await fixture();

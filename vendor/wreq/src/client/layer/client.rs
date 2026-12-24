@@ -194,7 +194,9 @@ where
                 this.h2_builder = this.h2_builder.options(opts);
             }
 
-            ConnectionDescriptor::new(uri, group, proxy, version, tls_options, socket_bind_options)
+            let mut descriptor = ConnectionDescriptor::new(uri, group, proxy, version, tls_options, socket_bind_options);
+            descriptor.dial_observer = req.extensions_mut().remove();
+            descriptor
         };
 
         Box::pin(this.send_request(req, descriptor).map_err(Into::into))

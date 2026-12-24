@@ -1,3 +1,5 @@
+import { freezeDiagnostics, type RequestDiagnostics } from './diagnostics.js';
+
 export type ErrorPhase =
   | 'configuration'
   | 'native-load'
@@ -13,6 +15,7 @@ export type ErrorPhase =
   | 'schema'
   | 'shutdown';
 export class OmreqError extends Error {
+  declare readonly diagnostics?: RequestDiagnostics;
   readonly brand = 'omreq.error.v1';
   constructor(
     readonly code: string,
@@ -32,6 +35,11 @@ export function isOmreqError(error: unknown): error is OmreqError {
     error.brand === 'omreq.error.v1'
   );
 }
+export function withDiagnostics(error: OmreqError, diagnostics?: RequestDiagnostics): OmreqError {
+  if (diagnostics && !error.diagnostics)
+    Object.defineProperty(error, 'diagnostics', { value: diagnostics, enumerable: true });
+  return error;
+}
 export function nativeError(error: unknown): OmreqError {
   if (isOmreqError(error)) return error;
   if (error instanceof Error) {
@@ -47,7 +55,12 @@ export function nativeError(error: unknown): OmreqError {
         typeof data.phase === 'string' &&
         typeof data.message === 'string'
       )
-        return new OmreqError(data.code, data.phase as ErrorPhase, data.message, { cause: error });
+        return withDiagnostics(
+          new OmreqError(data.code, data.phase as ErrorPhase, data.message, { cause: error }),
+          'diagnostics' in data
+            ? freezeDiagnostics(data.diagnostics as RequestDiagnostics)
+            : undefined,
+        );
     } catch {
       /* Native linker errors are classified by the loader. */
     }

@@ -49,6 +49,9 @@ try {
       [
         '-c',
         'core.autocrlf=false',
+        // Empty context lines are valid without a single trailing space.
+        '-c',
+        'diff.suppressBlankEmpty=true',
         'diff',
         '--no-index',
         '--no-ext-diff',

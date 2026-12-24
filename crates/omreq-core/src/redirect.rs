@@ -34,18 +34,23 @@ pub fn destination(status: u16, headers: &HeaderMap, current: &Url) -> Result<Op
     if values.next().is_some() {
         return Err(invalid_url());
     }
-    // Browsers decode a raw (non-percent-encoded) Location as UTF-8 when it is
-    // valid UTF-8, so `/café` sent as UTF-8 octets stays `/caf%C3%A9`. Other
-    // octets fall back to Latin-1, one character per byte.
+    // Keep every octet of a non-UTF-8 path or query. Transcoding through
+    // Latin-1 changes the resource (e.g. 0xe9 becomes 0xc3 0xa9). Retain
+    // ASCII URL syntax, including pre-existing percent escapes, for Url.
     let location = match std::str::from_utf8(value.as_bytes()) {
         Ok(text) => std::borrow::Cow::Borrowed(text),
-        Err(_) => std::borrow::Cow::Owned(
-            value
-                .as_bytes()
-                .iter()
-                .map(|b| char::from(*b))
-                .collect::<String>(),
-        ),
+        Err(_) => {
+            use std::fmt::Write;
+            let mut escaped = String::with_capacity(value.as_bytes().len());
+            for &byte in value.as_bytes() {
+                if byte.is_ascii() {
+                    escaped.push(char::from(byte));
+                } else {
+                    write!(&mut escaped, "%{byte:02X}").expect("writing to a String");
+                }
+            }
+            std::borrow::Cow::Owned(escaped)
+        }
     };
     let location = location.trim_matches([' ', '\t']);
     if location.is_empty() {
@@ -155,11 +160,19 @@ mod tests {
         assert!(destination(304, &headers, &base).unwrap().is_none());
     }
     #[test]
-    fn raw_utf8_locations_are_decoded_as_utf8_and_other_octets_as_latin1() {
+    fn locations_preserve_raw_path_query_and_existing_escapes() {
         let base = Url::parse("https://example.test/").unwrap();
         for (raw, expected) in [
             ("/café".as_bytes(), "https://example.test/caf%C3%A9"),
-            (b"/caf\xe9".as_slice(), "https://example.test/caf%C3%A9"),
+            (b"/caf\xe9".as_slice(), "https://example.test/caf%E9"),
+            (
+                b"/caf\xc3\xa9/\xe9?b=\x80&p=%f0#ignore".as_slice(),
+                "https://example.test/caf%C3%A9/%E9?b=%80&p=%f0",
+            ),
+            (
+                b"//caf\xc3\xa9.test/\xe9".as_slice(),
+                "https://xn--caf-dma.test/%E9",
+            ),
             (b"/%C3%A9".as_slice(), "https://example.test/%C3%A9"),
             (" /a b\t".as_bytes(), "https://example.test/a%20b"),
         ] {
@@ -173,6 +186,19 @@ mod tests {
                 expected
             );
         }
+    }
+    #[test]
+    fn an_invalid_host_is_not_reinterpreted_as_latin1() {
+        let base = Url::parse("https://example.test/").unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "location",
+            wreq::header::HeaderValue::from_bytes(b"//caf\xe9.test/x").unwrap(),
+        );
+        assert_eq!(
+            destination(302, &headers, &base).unwrap_err().code,
+            "ERR_REDIRECT_URL"
+        );
     }
     #[test]
     fn dropping_the_body_removes_request_body_headers() {

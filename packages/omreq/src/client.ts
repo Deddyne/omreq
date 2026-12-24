@@ -1,6 +1,7 @@
 import { isIP } from 'node:net';
 import { performance } from 'node:perf_hooks';
-import { invalid, keys, nativeError, OmreqError, positive } from './errors.js';
+import { readDiagnostics } from './diagnostics.js';
+import { invalid, keys, nativeError, OmreqError, positive, withDiagnostics } from './errors.js';
 import {
   type HeaderInput,
   type HeadersMode,
@@ -14,6 +15,7 @@ import {
   loadNative,
   type NativeClient,
   type NativeOperation,
+  type NativeStarted,
   type ProfileCheck,
 } from './native.js';
 import {
@@ -52,7 +54,25 @@ export interface RedirectOptions {
   allowInsecureRedirects?: boolean;
   sensitiveHeaders?: readonly string[];
 }
-export interface RequestOptions extends RedirectOptions {
+interface TransportOptions {
+  /** Attach a frozen, address-free attempt and timing summary. Off by default. */
+  diagnostics?: boolean;
+  /** New TCP and QUIC address attempts across the operation. Zero permits reuse. */
+  maxConnectAttempts?: number;
+  /** Repeat HTTP submissions across all hops. Does not relax the delivery policy. */
+  maxExtraHttpAttempts?: number;
+}
+function attemptLimit(value: number | undefined, name: string): void {
+  if (value !== undefined && (!Number.isInteger(value) || value < 0 || value > 2147483647))
+    invalid(`${name}: expected an integer from 0 to 2147483647`);
+}
+function validateTransport(options: TransportOptions): void {
+  if (options.diagnostics !== undefined && typeof options.diagnostics !== 'boolean')
+    invalid('diagnostics: expected a boolean');
+  attemptLimit(options.maxConnectAttempts, 'maxConnectAttempts');
+  attemptLimit(options.maxExtraHttpAttempts, 'maxExtraHttpAttempts');
+}
+export interface RequestOptions extends RedirectOptions, TransportOptions {
   method?: string;
   headers?: HeaderInput;
   /**
@@ -95,7 +115,7 @@ export interface ProxyOptions {
   https?: string | URL;
   noProxy?: string | readonly string[];
 }
-export interface ClientOptions extends RedirectOptions {
+export interface ClientOptions extends RedirectOptions, TransportOptions {
   /**
    * A proxy URL, explicit routes, or `'env'` to read HTTP_PROXY, HTTPS_PROXY,
    * ALL_PROXY and NO_PROXY once at construction. Omitted or `false`: direct
@@ -181,6 +201,8 @@ export interface OriginAdmissionStats {
   readonly waitingOperations: number;
 }
 export interface CookieRecord {
+  /** When present, each character in the name and value represents one raw byte. */
+  readonly encoding?: 'latin1';
   readonly name: string;
   readonly value: string;
   readonly domain: string;
@@ -249,6 +271,9 @@ const STANDARD_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE
 const NO_BODY: PreparedBody = Object.freeze({});
 const DECODE_UNLIMITED: DecodeOptions = Object.freeze({ limit: null });
 const requestKeys = [
+  'diagnostics',
+  'maxConnectAttempts',
+  'maxExtraHttpAttempts',
   ...redirectKeys,
   'method',
   'headers',
@@ -264,6 +289,9 @@ const requestKeys = [
   'decompress',
 ];
 const clientKeys = [
+  'diagnostics',
+  'maxConnectAttempts',
+  'maxExtraHttpAttempts',
   'cookies',
   ...redirectKeys,
   'profile',
@@ -399,6 +427,7 @@ function trimWsp(value: string): string {
   return value.replace(/^[ \t]+|[ \t]+$/g, '');
 }
 const COOKIE_RECORD_KEYS = [
+  'encoding',
   'name',
   'value',
   'domain',
@@ -416,8 +445,10 @@ function checkCookieRecord(record: unknown): CookieRecord {
   for (const key of Object.keys(obj))
     if (!COOKIE_RECORD_KEYS.includes(key))
       throw new OmreqError('ERR_INVALID_COOKIE', 'configuration', `Unknown cookie field: ${key}`);
-  const { name, value, domain, path, hostOnly, secure, httpOnly, sameSite, expiresAt } = obj;
+  const { name, value, domain, path, hostOnly, secure, httpOnly, sameSite, expiresAt, encoding } =
+    obj;
   if (
+    (encoding !== undefined && encoding !== 'latin1') ||
     typeof name !== 'string' ||
     typeof value !== 'string' ||
     typeof domain !== 'string' ||
@@ -430,6 +461,7 @@ function checkCookieRecord(record: unknown): CookieRecord {
   )
     throw new OmreqError('ERR_INVALID_COOKIE', 'configuration', 'Invalid cookie record');
   return {
+    ...(encoding === 'latin1' && { encoding }),
     name,
     value,
     domain,
@@ -669,6 +701,7 @@ export class OmreqClient {
   constructor(options: ClientOptions = {}) {
     if (!options || typeof options !== 'object') invalid('options: expected an object');
     keys(options, clientKeys, 'options');
+    validateTransport(options);
     if (options.cookies !== undefined && typeof options.cookies !== 'boolean')
       invalid('cookies: expected a boolean');
     if (options.decompress !== undefined && typeof options.decompress !== 'boolean')
@@ -833,6 +866,11 @@ export class OmreqClient {
     this.#assertOpen();
     if (!options || typeof options !== 'object') invalid('request options: expected an object');
     keys(options, requestKeys, 'request');
+    validateTransport(options);
+    const diagnostics = options.diagnostics ?? this.#options.diagnostics;
+    const maxConnectAttempts = options.maxConnectAttempts ?? this.#options.maxConnectAttempts;
+    const maxExtraHttpAttempts = options.maxExtraHttpAttempts ?? this.#options.maxExtraHttpAttempts;
+    let observed: Promise<NativeStarted> | undefined;
     const signal = options.signal;
     if (
       signal !== undefined &&
@@ -1101,6 +1139,9 @@ export class OmreqClient {
           method,
           headers,
           headerOverrides,
+          diagnostics: diagnostics || undefined,
+          maxConnectAttempts,
+          maxExtraHttpAttempts,
           streaming,
           replayable: !!prepared.replay,
           bodyLength: prepared.contentLength,
@@ -1126,6 +1167,7 @@ export class OmreqClient {
         prepared.bytes,
       );
       void executing.catch(() => {});
+      if (diagnostics) observed = executing;
       opened = true;
       this.#live++;
       if (signal?.aborted) {
@@ -1149,8 +1191,17 @@ export class OmreqClient {
           this.#uploads.add(upload);
         }
       }
-      const [status, httpVersion, finalUrl, rawHeaders, history, inline, cleaned, streamed] =
-        aborted ? await Promise.race([executing, aborted]) : await executing;
+      const [
+        status,
+        httpVersion,
+        finalUrl,
+        rawHeaders,
+        history,
+        inline,
+        cleaned,
+        streamed,
+        summary,
+      ] = aborted ? await Promise.race([executing, aborted]) : await executing;
       const meta: ResponseMeta = {
         status,
         url: finalUrl ?? url,
@@ -1158,6 +1209,7 @@ export class OmreqClient {
         headers: rawHeaders,
         redirects: history === undefined ? [] : (JSON.parse(history) as RedirectHop[]),
       };
+      if (summary !== undefined) meta.diagnostics = readDiagnostics(summary);
       upload?.stop();
       if (upload) void upload.cleanup();
       // Final headers end the request side: redirects can no longer replay
@@ -1197,13 +1249,25 @@ export class OmreqClient {
       }
       finish();
       const converted = nativeError(error);
+      // The signal promise can win before the native rejection. Cleanup is
+      // already complete, so recover its measurements without losing the cause.
+      if (observed && !converted.diagnostics && converted.code === 'ERR_ABORTED') {
+        const snapshot = await observed.then(
+          (result) => (result[8] === undefined ? undefined : readDiagnostics(result[8])),
+          (failure: unknown) => nativeError(failure).diagnostics,
+        );
+        withDiagnostics(converted, snapshot);
+      }
       if (
         uploadFailure !== undefined &&
         ['ERR_UPLOAD_SOURCE', 'ERR_RESOURCE_LIMIT'].includes(converted.code)
       )
-        throw new OmreqError(converted.code, converted.phase, converted.message, {
-          cause: uploadFailure,
-        });
+        throw withDiagnostics(
+          new OmreqError(converted.code, converted.phase, converted.message, {
+            cause: uploadFailure,
+          }),
+          converted.diagnostics,
+        );
       throw converted;
     }
   }

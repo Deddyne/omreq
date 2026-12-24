@@ -2,10 +2,10 @@
 
 # omreq
 
-**The fastest HTTP client for Node.js and Bun with a real Chrome fingerprint.**
+**An HTTP client for Node.js and Bun with Chrome transport profiles.**
 
-TLS (JA3/JA4), HTTP/2 (Akamai), HTTP/3 (QUIC) and header order identical to Chrome, byte for byte.<br>
-Rust + BoringSSL in-process: up to **43% faster than wreq-js** and **up to 3× faster than `fetch`**.
+In-process Rust and BoringSSL, with TLS, HTTP/1, HTTP/2 and HTTP/3 checks
+against controlled captures of specific Chrome builds.
 
 ![status](https://img.shields.io/badge/status-release-2ea44f)
 ![chrome](https://img.shields.io/badge/Chrome-159-4285F4?logo=googlechrome&logoColor=white)
@@ -51,7 +51,7 @@ omreq is an HTTP client: it doesn't run JavaScript or solve CAPTCHAs.
 | Newest Chrome profile | ![159](https://img.shields.io/badge/159-2ea44f) | ![149](https://img.shields.io/badge/149-cf222e) | ![152](https://img.shields.io/badge/152-cf222e) |
 | HTTP/3 with Chrome's QUIC fingerprint, on by default like Chrome | ![yes](https://img.shields.io/badge/yes-2ea44f) | ![no HTTP/3](https://img.shields.io/badge/no%20HTTP%2F3-cf222e) | ![opt-in only](https://img.shields.io/badge/opt--in%20only-cf222e) |
 | Tested against a real Chrome capture | ![byte for byte](https://img.shields.io/badge/byte%20for%20byte-2ea44f) | ![hashes only](https://img.shields.io/badge/hashes%20only-cf222e) | ![hashes only](https://img.shields.io/badge/hashes%20only-cf222e) |
-| TLS HTTP/2 throughput, req/s | ![86.1k](https://img.shields.io/badge/86.1k-2ea44f) | ![60.4k](https://img.shields.io/badge/60.4k-cf222e) | ![not measured](https://img.shields.io/badge/not%20measured-lightgrey) |
+| Historical TLS HTTP/2 GET, 2 B, Node 26 on Apple M4, c=20, req/s | ![86.1k](https://img.shields.io/badge/86.1k-2ea44f) | ![60.4k](https://img.shields.io/badge/60.4k-cf222e) | ![not measured](https://img.shields.io/badge/not%20measured-lightgrey) |
 | Native engine ships in the npm package | ![yes](https://img.shields.io/badge/yes-2ea44f) | ![yes](https://img.shields.io/badge/yes-2ea44f) | ![downloaded at first run](https://img.shields.io/badge/downloaded%20at%20first%20run-cf222e) |
 | Release status | ![release](https://img.shields.io/badge/release-2ea44f) | ![stable](https://img.shields.io/badge/stable-2ea44f) | ![alpha](https://img.shields.io/badge/alpha-cf222e) |
 
@@ -61,9 +61,16 @@ exactly, on Node and Bun. JA3/JA4/Akamai hashes leave most of those bytes out.
 
 ## Features
 
+- **[Request diagnostics](docs/usage.md#request-diagnostics)** with `diagnostics: true`.
+  Inspect dial attempts, HTTP submissions, fallback reasons and timings on responses
+  and transport errors. The summary excludes addresses, headers and bodies.
+- **[Attempt limits](docs/usage.md#attempt-limits)** for new connections and repeat
+  HTTP submissions, configurable per client and per request.
 - **Chrome fingerprint out of the box**: TLS, HTTP/1.1, HTTP/2, HTTP/3 and headers, checked
   against a real Chrome
-- **HTTP/3 like Chrome**: discovered through Alt-Svc or DNS HTTPS records, with TCP fallback
+- **HTTP/3** via Alt-Svc or DNS HTTPS records, with [replay-aware TCP fallback](docs/usage.md#http3).
+  A lost connection after a `POST` can return `ERR_DELIVERY_UNKNOWN`. Check the result
+  with the server before submitting the operation again.
 - **One-word profiles**: `'chrome'`, `'chrome-win'`, `'chrome-macos'`, `'chrome159-win'` or
   your own in TS/JSON
 - **Exact header control**: merge onto profile defaults or send exact per-request wire order
@@ -82,8 +89,10 @@ exactly, on Node and Bun. JA3/JA4/Akamai hashes leave most of those bytes out.
 
 ## Performance
 
-Against [wreq-js](https://github.com/sqdshguy/wreq-js) 3.2.0 (same `wreq` engine) and built-in
-`fetch`. Node 26, Apple M4, requests per second:
+These historical loopback measurements used Node 26 on an Apple M4,
+[wreq-js](https://github.com/sqdshguy/wreq-js) 3.2.0 and built-in `fetch`.
+The table reports requests per second at concurrency 20. Rankings vary by
+platform, client version, protocol, payload and header policy.
 
 | Scenario | omreq | wreq-js | `fetch` |
 | --- | ---: | ---: | ---: |
@@ -93,7 +102,9 @@ Against [wreq-js](https://github.com/sqdshguy/wreq-js) 3.2.0 (same `wreq` engine
 | TLS HTTP/2 GET 2 B, c=20 | **86.1k** | 60.4k | — |
 | TLS HTTP/2 GET 4 KiB, c=20 | **61.2k** | 46.8k | — |
 
-Harness: [`scripts/compare`](scripts/compare).
+Use `pnpm bench:local` for current results with default and controlled headers.
+The [benchmark guide](scripts/compare/README.md) describes the workloads,
+optional comparison clients, latency percentiles and serial phase measurements.
 
 ## Install
 
@@ -160,8 +171,21 @@ await client.close({ graceful: true });
 
 ## Development
 
+The local TLS fixtures use the OpenSSL command line. Install OpenSSL on `PATH`
+or set `OMREQ_OPENSSL` to its executable. On Windows the fixtures also check
+the standard Git for Windows installation.
+
+When the Windows target path contains spaces, the build and test scripts put
+Cargo intermediates under `%LOCALAPPDATA%\omreq\cargo` or the Cargo home directory
+to keep CMake's NASM paths intact. Final binaries still go to the target directory.
+For direct Cargo commands, or to choose a different private cache without spaces,
+set [`CARGO_BUILD_BUILD_DIR`](https://doc.rust-lang.org/cargo/reference/config.html#buildbuild-dir)
+to a path such as `D:\build\omreq\{workspace-path-hash}` for the current shell.
+
 ```bash
-pnpm check        # lint, types, clippy, Rust + Node + Bun tests
+pnpm check:tools  # check OpenSSL before building
+pnpm check        # generated files, lint, types, clippy, Rust + Node + Bun tests
+pnpm deps:refresh # regenerate and verify notices after updating dependencies
 pnpm profile:new  # new Chrome out? capture it and verify byte for byte
 pnpm evidence     # full qualification, incl. wire comparison with real Chrome
 ```

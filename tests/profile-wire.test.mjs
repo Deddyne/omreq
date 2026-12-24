@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import net from 'node:net';
 import test from 'node:test';
 import { normalizedClientHello, parseClientHello } from '../fixtures/clienthello.mjs';
 import { http2WireFixture } from '../fixtures/http2-wire.mjs';
+import { canonicalHttp1, matchesTarget, paths } from '../fixtures/navigation-pair.mjs';
 import {
   checkProfile,
   createClient,
@@ -72,6 +73,23 @@ for (const entry of chromeProfiles().filter(hasReferences)) {
       await new Promise((r) => server.close(r));
     }
   });
+  const http1Capture = referenceUrl(entry, 'http1-capture.json');
+  if (existsSync(http1Capture))
+    test(`G1 ${entry.name}: both HTTP/1 requests match Chrome`, async () => {
+      const capture = JSON.parse(readFileSync(http1Capture, 'utf8'));
+      assert(matchesTarget(profile.target, capture.browser));
+      assert.equal(capture.profileId, profile.id);
+      const fixture = await http2WireFixture({ protocol: 'http/1.1' });
+      const client = createClient({ profile, ca: fixture.ca, trustStore: 'chromium' });
+      try {
+        for (const path of paths) await (await client.get(fixture.url + path)).bytes();
+        const raw = Buffer.concat(fixture.connections.flatMap((c) => c.raw));
+        assert.equal(canonicalHttp1(raw, fixture.url), capture.canonical);
+      } finally {
+        await client.close();
+        await fixture.close();
+      }
+    });
   test(`G1 ${entry.name}: HTTP2 settings, pseudo headers and literal headers match Chrome on reuse`, async () => {
     const fixture = await http2WireFixture();
     const c = createClient({ profile, ca: fixture.ca, trustStore: 'chromium' });

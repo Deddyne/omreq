@@ -29,7 +29,7 @@ export interface NativeOperation {
   cancel(code: string): void;
 }
 /**
- * `[status, httpVersion, url, headers, redirects, body, cleaned, operation]`.
+ * `[status, httpVersion, url, headers, redirects, body, cleaned, operation, diagnostics?]`.
  * `url` is set only when it differs from the requested URL; `headers` is
  * `name\0value\0…`; `redirects` is JSON history when there was any; `body` is
  * set when the whole response body arrived with the headers, otherwise
@@ -44,6 +44,7 @@ export type NativeStarted = [
   body: Buffer | undefined,
   cleaned: boolean,
   operation: NativeOperation | undefined,
+  diagnostics?: string,
 ];
 export interface NativeClient {
   request(id: number, url: string, config: string, body?: Buffer): Promise<NativeStarted>;

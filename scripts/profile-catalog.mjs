@@ -39,6 +39,22 @@ export const latestChrome = (platform) =>
 export function selectedProfile(argv = process.argv) {
   const flag = argv.indexOf('--profile');
   const name = flag >= 0 ? argv[flag + 1] : process.env.OMREQ_PROFILE;
+  if (argv.includes('--candidate') || process.env.OMREQ_PROFILE_CANDIDATE === '1') {
+    const parsed = /^chrome(\d{1,4})(-win)?$/.exec(name);
+    if (!parsed) throw Error('Expected --profile chrome<major>[-win] with --candidate');
+    const major = Number(parsed[1]),
+      platform = parsed[2] ? 'windows' : 'macos';
+    const qualification = `artifacts/qualification/${name}-candidate`;
+    return {
+      name,
+      major,
+      platform,
+      qualification,
+      path: `${qualification}/candidate.json`,
+      destination: `profiles/chrome-${major}-${platform}.json`,
+      references: `fixtures/references/${name}`,
+    };
+  }
   if (!name) return latestChrome();
   const entry = chromeProfiles().find((p) => p.name === name);
   if (!entry)

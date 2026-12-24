@@ -1,5 +1,13 @@
 import { type Coding, decodeAll, decodeIterator, parseCodings } from './decode.js';
-import { invalid, nativeError, OmreqError, positive } from './errors.js';
+import type { RequestDiagnostics } from './diagnostics.js';
+import {
+  type ErrorPhase,
+  invalid,
+  nativeError,
+  OmreqError,
+  positive,
+  withDiagnostics,
+} from './errors.js';
 import { ResponseHeaders } from './headers.js';
 import type { NativeOperation } from './native.js';
 export interface StandardSchemaV1<Input = unknown, Output = Input> {
@@ -25,6 +33,7 @@ type StandardSchemaOutput<S extends StandardSchemaV1> = S['~standard'] extends {
 /** Protocol of the final response. HTTP/1.0 is accepted from legacy servers. */
 export type HttpVersion = '1.0' | '1.1' | '2' | '3';
 export interface ResponseMeta {
+  diagnostics?: RequestDiagnostics;
   status: number;
   url: string;
   httpVersion: HttpVersion;
@@ -63,6 +72,7 @@ function decoderFor(label: string): TextDecoder | undefined {
   }
 }
 export class OmreqResponse {
+  declare readonly diagnostics?: RequestDiagnostics;
   readonly status: number;
   readonly ok: boolean;
   readonly url: string;
@@ -104,6 +114,7 @@ export class OmreqResponse {
     this.#operation = operation;
     this.#cleanup = cleanup;
     this.#inline = inline;
+    if (meta.diagnostics) this.diagnostics = meta.diagnostics;
     this.status = meta.status;
     this.ok = meta.status >= 200 && meta.status < 300;
     this.url = meta.url;
@@ -146,13 +157,16 @@ export class OmreqResponse {
     if (this.#state !== 'disposed') this.#state = state;
     this.onFinish();
   }
+  #error(code: string, phase: ErrorPhase, message: string, options?: ErrorOptions): OmreqError {
+    return withDiagnostics(new OmreqError(code, phase, message, options), this.diagnostics);
+  }
   #failure(error: unknown): OmreqError {
     const converted = nativeError(error);
     if (converted.code === 'ERR_ABORTED')
-      return new OmreqError(converted.code, converted.phase, converted.message, {
+      return this.#error(converted.code, converted.phase, converted.message, {
         cause: this.abortCause(),
       });
-    return converted;
+    return withDiagnostics(converted, this.diagnostics);
   }
   get bodyState(): BodyState {
     return this.#state;
@@ -162,9 +176,9 @@ export class OmreqResponse {
   }
   #claim(): void {
     if (this.#state === 'disposed')
-      throw new OmreqError('ERR_BODY_DISPOSED', 'body', 'Response has been disposed');
+      throw this.#error('ERR_BODY_DISPOSED', 'body', 'Response has been disposed');
     if (this.#used)
-      throw new OmreqError('ERR_BODY_USED', 'body', 'Response body already has an owner');
+      throw this.#error('ERR_BODY_USED', 'body', 'Response body already has an owner');
     this.#used = true;
     this.#state = 'reading';
   }
@@ -186,6 +200,7 @@ export class OmreqResponse {
         this.#ended('errored');
       },
       () => this.#state === 'disposed',
+      this.diagnostics,
     );
     this.#abortDecode = decoded.destroy;
     return decoded.iterator;
@@ -196,12 +211,11 @@ export class OmreqResponse {
     let pending = false;
     const next = async (): Promise<IteratorResult<Uint8Array>> => {
       if (ended) return { done: true, value: undefined };
-      if (pending)
-        throw new OmreqError('ERR_BODY_USED', 'body', 'Only one body read may be pending');
+      if (pending) throw this.#error('ERR_BODY_USED', 'body', 'Only one body read may be pending');
       pending = true;
       try {
         if (this.#state === 'disposed')
-          throw new OmreqError('ERR_BODY_DISPOSED', 'body', 'Response has been disposed');
+          throw this.#error('ERR_BODY_DISPOSED', 'body', 'Response has been disposed');
         const inline = this.#inline;
         this.#inline = undefined;
         if (inline !== undefined && inline.byteLength > 0) return { done: false, value: inline };
@@ -266,7 +280,7 @@ export class OmreqResponse {
       await this.#settled();
       if (inline.byteLength > max) {
         this.#ended('errored');
-        throw new OmreqError('ERR_RESOURCE_LIMIT', 'body', 'Buffered response byte limit exceeded');
+        throw this.#error('ERR_RESOURCE_LIMIT', 'body', 'Buffered response byte limit exceeded');
       }
       return this.#decoded(inline, max);
     }
@@ -291,7 +305,7 @@ export class OmreqResponse {
         body = await decodeAll(body, this.#codings, Math.min(max, this.#limit ?? max));
       } catch (error) {
         this.#ended('errored');
-        throw error;
+        throw this.#failure(error);
       }
     }
     this.#ended('consumed');
@@ -310,7 +324,7 @@ export class OmreqResponse {
       try {
         decoder = new TextDecoder(options.encoding, { fatal });
       } catch {
-        throw new OmreqError('ERR_DECODE', 'decode', 'Unsupported text encoding');
+        throw this.#error('ERR_DECODE', 'decode', 'Unsupported text encoding');
       }
     } else {
       const label = /(?:^|;\s*)charset\s*=\s*["']?([^\s;"']+)/i.exec(
@@ -324,7 +338,7 @@ export class OmreqResponse {
     try {
       return decoder.decode(bytes);
     } catch (cause) {
-      throw new OmreqError('ERR_DECODE', 'decode', 'Text decoding failed', { cause });
+      throw this.#error('ERR_DECODE', 'decode', 'Text decoding failed', { cause });
     }
   }
   async json(): Promise<unknown>;
@@ -340,13 +354,13 @@ export class OmreqResponse {
     try {
       text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
     } catch (cause) {
-      throw new OmreqError('ERR_DECODE', 'decode', 'JSON must contain valid UTF-8', { cause });
+      throw this.#error('ERR_DECODE', 'decode', 'JSON must contain valid UTF-8', { cause });
     }
     let value: unknown;
     try {
       value = JSON.parse(text);
     } catch (cause) {
-      throw new OmreqError('ERR_JSON_PARSE', 'decode', 'Response does not contain valid JSON', {
+      throw this.#error('ERR_JSON_PARSE', 'decode', 'Response does not contain valid JSON', {
         cause,
       });
     }
@@ -354,18 +368,15 @@ export class OmreqResponse {
     try {
       const result = await schema['~standard'].validate(value);
       if ('issues' in result && result.issues !== undefined)
-        throw new OmreqError(
-          'ERR_SCHEMA_VALIDATION',
-          'schema',
-          'Response failed schema validation',
-          { cause: result.issues },
-        );
+        throw this.#error('ERR_SCHEMA_VALIDATION', 'schema', 'Response failed schema validation', {
+          cause: result.issues,
+        });
       if (!('value' in result))
-        throw new OmreqError('ERR_SCHEMA_VALIDATION', 'schema', 'Validator returned no output');
+        throw this.#error('ERR_SCHEMA_VALIDATION', 'schema', 'Validator returned no output');
       return result.value;
     } catch (cause) {
       if (cause instanceof OmreqError) throw cause;
-      throw new OmreqError('ERR_SCHEMA_VALIDATION', 'schema', 'Response schema validator failed', {
+      throw this.#error('ERR_SCHEMA_VALIDATION', 'schema', 'Response schema validator failed', {
         cause,
       });
     }

@@ -27,6 +27,7 @@ pub(crate) struct ConnectionId(Arc<(Group, AtomicU64)>);
 #[must_use]
 #[derive(Clone)]
 pub(crate) struct ConnectionDescriptor {
+    pub(crate) dial_observer: Option<Arc<dyn crate::socket::DialObserver>>,
     uri: Uri,
     version: Option<Version>,
     proxy: Option<Matcher>,
@@ -91,6 +92,7 @@ impl ConnectionDescriptor {
         };
 
         ConnectionDescriptor {
+            dial_observer: None,
             uri,
             proxy,
             version,

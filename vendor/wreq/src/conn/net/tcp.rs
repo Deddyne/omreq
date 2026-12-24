@@ -522,6 +522,10 @@ where S::TcpStream: From<socket2::Socket> {
         } else { None };
         // Lease is declared before the socket future, so cancellation drops
         // its raw socket before returning the reservation.
+        let started = if let Some(observer) = &config.dial_observer {
+            observer.connecting().map_err(ConnectError::tcp)?;
+            Some((observer, std::time::Instant::now()))
+        } else { None };
         let mut future = connect_socket(&addr, &config, &connector)?;
         let inner = std::future::poll_fn(|cx| {
             if lease.as_ref().is_some_and(|l| l.poll_closed(cx, false).is_ready()) {
@@ -530,6 +534,7 @@ where S::TcpStream: From<socket2::Socket> {
             Pin::new(&mut future).poll(cx).map_err(ConnectError::tcp)
         }).await?;
         if let Some(lease) = &lease { lease.established(); }
+        if let Some((observer, start)) = started { observer.connected(start.elapsed()); }
         Ok(Observed { inner, lease })
     }))
 }
@@ -681,7 +686,7 @@ impl ConnectError {
     }
 
     /// Wraps an error produced while opening a TCP connection.
-    fn tcp<E>(cause: E) -> ConnectError
+    pub(crate) fn tcp<E>(cause: E) -> ConnectError
     where
         E: Into<BoxError>,
     {
@@ -745,6 +750,7 @@ impl StdError for ConnectError {
 
 #[derive(Clone)]
 pub(crate) struct TcpOptions {
+    pub dial_observer: Option<Arc<dyn crate::socket::DialObserver>>,
     pub socket_observer: Option<Arc<dyn SocketObserver>>,
     pub connection_origin: Option<http::Uri>,
     pub enforce_http: bool,
@@ -938,6 +944,7 @@ mod tests {
     ) -> TcpOptions {
         TcpOptions {
             socket_observer: None,
+            dial_observer: None,
             connection_origin: None,
             enforce_http: false,
             connect_timeout,

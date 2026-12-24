@@ -20,7 +20,7 @@ use quic::{Connection, ConnectionError, Endpoint, ReadError, RecvStream, SendStr
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use super::{profile::Http3Profile, profile::Pseudo, qpack};
+use super::{SendError, pool::Lease, profile::Http3Profile, profile::Pseudo, qpack};
 use crate::error::{Error, Result};
 
 const H3_NO_ERROR: u32 = 0x100;
@@ -172,6 +172,7 @@ struct FrameReader {
     recv: RecvStream,
     buf: BytesMut,
     fin: bool,
+    received_bytes: bool,
     /// For a request stream: the stream ID and decoder stream to announce an abandoned field
     /// section on (Stream Cancellation, RFC 9204 section 4.4.2). QUICHE sends it for every
     /// request stream reset before its FIN while its own table capacity is non-zero.
@@ -190,6 +191,7 @@ impl FrameReader {
             recv,
             buf: BytesMut::new(),
             fin: false,
+            received_bytes: false,
             cancellation: None,
             unacked_qpack: false,
             reset: None,
@@ -213,6 +215,7 @@ impl FrameReader {
         if n == 0 {
             self.fin = true;
         } else {
+            self.received_bytes = true;
             self.buf.extend_from_slice(&chunk[..n]);
         }
         Poll::Ready(Ok(()))
@@ -370,22 +373,7 @@ struct Shared {
     seen_decoder: AtomicBool,
     goaway: AtomicBool,
     goaway_id: AtomicU64,
-    active_streams: AtomicUsize,
     closed: CancellationToken,
-}
-
-/// Decrements `Shared::active_streams` when a request stream completes or drops.
-struct ActiveStream(Arc<Shared>);
-impl ActiveStream {
-    fn new(shared: &Arc<Shared>) -> Self {
-        shared.active_streams.fetch_add(1, Ordering::SeqCst);
-        Self(shared.clone())
-    }
-}
-impl Drop for ActiveStream {
-    fn drop(&mut self) {
-        self.0.active_streams.fetch_sub(1, Ordering::SeqCst);
-    }
 }
 
 impl Shared {
@@ -403,6 +391,12 @@ pub(crate) struct H3Connection {
     control: Arc<tokio::sync::Mutex<SendStream>>,
     // The endpoint owns the UDP socket; it lives as long as the connection.
     _endpoint: Endpoint,
+}
+
+pub(super) struct RequestHead<'a> {
+    pub method: &'a http::Method,
+    pub uri: &'a http::Uri,
+    pub headers: Vec<(HeaderName, HeaderValue)>,
 }
 
 impl H3Connection {
@@ -441,7 +435,6 @@ impl H3Connection {
             seen_decoder: AtomicBool::new(false),
             goaway: AtomicBool::new(false),
             goaway_id: AtomicU64::new(u64::MAX),
-            active_streams: AtomicUsize::new(0),
             closed: CancellationToken::new(),
         });
 
@@ -550,35 +543,32 @@ impl H3Connection {
             && self.shared.quic.close_reason().is_none()
     }
 
-    /// True when no request stream is currently in flight on this connection.
-    pub(crate) fn is_idle(&self) -> bool {
-        self.shared.active_streams.load(Ordering::SeqCst) == 0
-    }
-
     pub(crate) fn close(&self) {
         self.shared.quic.close(code(H3_NO_ERROR), b"");
         self.shared.closed.cancel();
     }
 
-    /// A response stream read that failed before the response headers. It is retryable when
-    /// the connection broke or the server rejected the request unprocessed (RFC 9114 section
-    /// 4.1.1), as Chromium resends such requests.
-    fn read_failed(&self, reader: &FrameReader, error: &H3Error) -> RequestError {
-        if reader.reset == Some(H3_REQUEST_REJECTED) {
-            return RequestError {
-                error: protocol("HTTP/3 request rejected by the server"),
-                retryable: true,
-            };
+    fn connection_failed(reason: Option<&ConnectionError>, response_started: bool) -> SendError {
+        let error = reason.map_or_else(
+            || protocol("HTTP/3 connection closed"),
+            |reason| connection_error(reason, "headers"),
+        );
+        // A response may be partial or informational. Once we saw any of it, or
+        // a deadline expired, there is no transparent recovery on a new transport.
+        if response_started || error.code == "ERR_TIMEOUT" {
+            SendError::Failed(error)
+        } else {
+            SendError::Ambiguous(error)
+        }
+    }
+
+    fn read_failed(&self, reader: &FrameReader, error: &H3Error) -> SendError {
+        if !reader.received_bytes && reader.reset == Some(H3_REQUEST_REJECTED) {
+            return SendError::Rejected(protocol("HTTP/3 request rejected by the server"));
         }
         match self.shared.quic.close_reason() {
-            Some(reason) => RequestError {
-                error: connection_error(&reason, "headers"),
-                retryable: true,
-            },
-            None => RequestError {
-                error: protocol(&error.0),
-                retryable: false,
-            },
+            Some(reason) => Self::connection_failed(Some(&reason), reader.received_bytes),
+            None => SendError::Failed(protocol(&error.0)),
         }
     }
 
@@ -605,15 +595,18 @@ impl H3Connection {
     /// Sends one request on a stream from [`Self::open`] and returns its response once the
     /// final response headers arrived. Each header in `headers` is already in wire order with
     /// a lowercase name.
-    pub(crate) async fn send(
+    pub(super) async fn send(
         self: &Arc<Self>,
         (send, recv): (SendStream, RecvStream),
-        method: &http::Method,
-        uri: &http::Uri,
-        headers: Vec<(HeaderName, HeaderValue)>,
+        RequestHead {
+            method,
+            uri,
+            headers,
+        }: RequestHead<'_>,
         body: wreq::Body,
-    ) -> std::result::Result<http::Response<H3Body>, RequestError> {
-        let active = ActiveStream::new(&self.shared);
+        lease: Lease,
+        tracker: Option<&crate::diagnostics::Tracker>,
+    ) -> std::result::Result<http::Response<H3Body>, SendError> {
         let stream_id: u64 = send.id().into();
         // Until the request is handed to the upload task, dropping this future resets the
         // request side: a dropped `SendStream` would otherwise end a partial HEADERS frame.
@@ -625,10 +618,7 @@ impl H3Connection {
         let cancel = CancellationToken::new();
         // Resets the request side when the response future is dropped before it completes.
         let guard = cancel.clone().drop_guard();
-        let fatal = |error| RequestError {
-            error,
-            retryable: false,
-        };
+        let fatal = SendError::Failed;
 
         let authority = match uri.port_u16() {
             Some(port) if port != 443 => format!("{}:{port}", uri.host().unwrap_or_default()),
@@ -679,22 +669,19 @@ impl H3Connection {
         put_varint(&mut head, FRAME_HEADERS);
         put_varint(&mut head, block.len() as u64);
         head.extend_from_slice(&block);
+        if let Some(t) = tracker {
+            t.submitted(crate::diagnostics::Protocol::Http3);
+        }
         let written = match send.0.as_mut() {
             Some(stream) => stream.write_all(&head).await,
             None => unreachable!("request stream taken before it was written"),
         };
         if let Err(error) = written {
             return Err(match error {
-                // The connection failed before the server saw the request.
-                quic::WriteError::ConnectionLost(e) => RequestError {
-                    error: connection_error(&e, "headers"),
-                    retryable: true,
-                },
+                // write_all may have committed part of HEADERS.
+                quic::WriteError::ConnectionLost(e) => Self::connection_failed(Some(&e), false),
                 quic::WriteError::Stopped(c) if c.into_inner() == H3_REQUEST_REJECTED => {
-                    RequestError {
-                        error: protocol("HTTP/3 request rejected by the server"),
-                        retryable: true,
-                    }
+                    SendError::Rejected(protocol("HTTP/3 request rejected by the server"))
                 }
                 other => fatal(protocol(&format!("HTTP/3 request stream failed: {other}"))),
             });
@@ -718,16 +705,11 @@ impl H3Connection {
             .clamp(65536, MAX_HEADER_FRAME_BYTES);
         let (status, headers) = loop {
             let frame = tokio::select! {
-                _ = self.shared.closed.cancelled() => {
-                    return Err(RequestError {
-                        error: match self.shared.quic.close_reason() {
-                            Some(e) => connection_error(&e, "headers"),
-                            None => protocol("HTTP/3 connection closed"),
-                        },
-                        retryable: true,
-                    });
-                }
+                biased;
                 frame = poll_fn(|cx| reader.poll_frame_header(cx)) => frame,
+                _ = self.shared.closed.cancelled() => {
+                    return Err(Self::connection_failed(self.shared.quic.close_reason().as_ref(), reader.received_bytes));
+                }
             };
             let (kind, length) = match frame {
                 Ok(Some(frame)) => frame,
@@ -807,7 +789,7 @@ impl H3Connection {
             received: 0,
             done: false,
             _upload: guard,
-            _active: active,
+            _lease: lease,
         };
         let mut response = http::Response::new(body);
         *response.status_mut() = status;
@@ -821,7 +803,7 @@ impl H3Connection {
         stream_id: u64,
         block: &mut Bytes,
         max_size: u64,
-    ) -> std::result::Result<Vec<HeaderField<'static>>, RequestError> {
+    ) -> std::result::Result<Vec<HeaderField<'static>>, SendError> {
         let qpack = &self.shared.qpack;
         let mut prefix = None;
         // Counts this stream as blocked until it decodes or the request is abandoned.
@@ -838,43 +820,24 @@ impl H3Connection {
                             qpack.blocked.fetch_sub(1, Ordering::SeqCst);
                             self.shared
                                 .fail(QPACK_DECOMPRESSION_FAILED, "too many blocked streams");
-                            return Err(RequestError {
-                                error: protocol("QPACK blocked streams exceeded"),
-                                retryable: false,
-                            });
+                            return Err(SendError::Failed(protocol(
+                                "QPACK blocked streams exceeded",
+                            )));
                         }
                         blocked = Some(BlockedStream(&qpack.blocked));
                     }
                     tokio::select! {
                         _ = changed => {}
                         _ = self.shared.closed.cancelled() => {
-                            return Err(RequestError {
-                                error: match self.shared.quic.close_reason() {
-                                    Some(e) => connection_error(&e, "headers"),
-                                    None => protocol("HTTP/3 connection closed"),
-                                },
-                                retryable: true,
-                            });
+                            return Err(Self::connection_failed(self.shared.quic.close_reason().as_ref(), true));
                         }
                     }
                 }
-                Err(DecoderError::HeaderTooLong(_)) => {
-                    return Err(RequestError {
-                        error: Error::new(
-                            "ERR_RESOURCE_LIMIT",
-                            "headers",
-                            "Response headers exceeded the limit",
-                        ),
-                        retryable: false,
-                    });
-                }
+                Err(DecoderError::HeaderTooLong(_)) => {}
                 Err(_) => {
                     self.shared
                         .fail(QPACK_DECOMPRESSION_FAILED, "QPACK decompression failed");
-                    return Err(RequestError {
-                        error: protocol("QPACK decompression failed"),
-                        retryable: false,
-                    });
+                    return Err(SendError::Failed(protocol("QPACK decompression failed")));
                 }
             }
         }
@@ -886,14 +849,6 @@ impl Drop for H3Connection {
         // The last handle is gone: no request can use the connection any more.
         self.close();
     }
-}
-
-/// A request that failed on an HTTP/3 connection.
-pub(crate) struct RequestError {
-    pub(crate) error: Error,
-    /// The server did not process the request: the connection failed or the stream was
-    /// rejected before the response headers, so it may be sent again elsewhere.
-    pub(crate) retryable: bool,
 }
 
 /// Decrements the blocked-stream count when dropped.
@@ -1221,7 +1176,7 @@ pub(crate) struct H3Body {
     received: u64,
     done: bool,
     _upload: tokio_util::sync::DropGuard,
-    _active: ActiveStream,
+    _lease: Lease,
 }
 
 impl Body for H3Body {

@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
+import { openssl } from '../fixtures/openssl.mjs';
 import { fixture } from '../fixtures/server.mjs';
 import { createClient } from '../packages/omreq/dist/index.mjs';
 
@@ -18,7 +19,7 @@ function certificate() {
     '[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=localhost\n[ext]\nsubjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:TRUE\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\nkeyUsage=critical,digitalSignature,keyCertSign\nextendedKeyUsage=serverAuth\n',
   );
   execFileSync(
-    'openssl',
+    openssl(),
     [
       'req',
       '-x509',

@@ -7,6 +7,11 @@ on:
   pull_request:
     paths-ignore: ['**.md', '!THIRD_PARTY_NOTICES.md', 'docs/**']
   workflow_dispatch:
+    inputs:
+      measure_loopback:
+        description: Record local omreq measurements on each build runner
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -55,13 +60,13 @@ jobs:
           key: cargo-${{ matrix.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'vendor/**/Cargo.toml') }}
           restore-keys: cargo-${{ matrix.os }}-
       - run: pnpm install --frozen-lockfile
+      - run: pnpm check:tools
       - run: pnpm build
       # Platform-independent checks (lint, types, clippy, Rust tests, notices) run once.
       - if: runner.os == 'Linux'
         run: |
           node scripts/verify-cookies.mjs --self-test
-          node scripts/notices.mjs --check
-          node scripts/build-llms.mjs --check
+          pnpm check:generated
           pnpm lint
           pnpm typecheck
           cargo fmt --all --check
@@ -72,6 +77,23 @@ jobs:
       - run: pnpm test:bun
       - run: pnpm pack:check
       - run: node scripts/smoke.mjs
+      - name: Measure warm HTTP/1.1 and HTTP/2 requests
+        if: github.event_name == 'workflow_dispatch' && inputs.measure_loopback
+        env:
+          OUT: artifacts/loopback.json
+        run: pnpm bench:local
+      - name: Measure the JavaScript and native request phases
+        if: github.event_name == 'workflow_dispatch' && inputs.measure_loopback
+        env:
+          OUT: artifacts/loopback-phases.json
+        run: pnpm bench:phases
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'workflow_dispatch' && inputs.measure_loopback
+        with:
+          name: loopback-${{ matrix.target }}
+          path: artifacts/loopback*.json
+          if-no-files-found: error
+          retention-days: 14
       - if: always() && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

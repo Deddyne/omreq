@@ -7,6 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { cargoBuild } from '../scripts/cargo.mjs';
+import { openssl } from './openssl.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 
@@ -14,15 +16,16 @@ let built = false;
 
 /** Builds the h3 recorder server once and returns its path. */
 export function h3FixtureBinary() {
+  const { target, env } = cargoBuild(root);
   const binary = join(
-    root,
-    'target',
+    target,
     'debug',
     process.platform === 'win32' ? 'omreq-h3-fixture.exe' : 'omreq-h3-fixture',
   );
   if (!built && (!process.env.OMREQ_H3_FIXTURE_SKIP_BUILD || !existsSync(binary))) {
     execFileSync('cargo', ['build', '--quiet', '--locked', '-p', 'omreq-h3-fixture'], {
       cwd: root,
+      env,
       stdio: 'inherit',
     });
     built = true;
@@ -38,15 +41,16 @@ export async function http3WireFixture({
   settings = '',
   delayMs = 0,
   qpackDynamic = false,
+  largeBody = false,
   reject = '',
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'omreq-h3-wire-'));
   writeFileSync(
     join(dir, 'cert.cnf'),
-    '[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=localhost\n[ext]\nsubjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,digitalSignature,keyCertSign\nextendedKeyUsage=serverAuth\n',
+    '[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=localhost\n[ext]\nsubjectAltName=DNS:localhost,DNS:second.localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,digitalSignature,keyCertSign\nextendedKeyUsage=serverAuth\n',
   );
   execFileSync(
-    'openssl',
+    openssl(),
     [
       'req',
       '-x509',
@@ -67,7 +71,7 @@ export async function http3WireFixture({
   const ca = readFileSync(join(dir, 'cert.pem'), 'utf8');
   // The same certificate and key can serve a TCP origin that advertises this fixture.
   const key = readFileSync(join(dir, 'key.pem'), 'utf8');
-  const publicPem = execFileSync('openssl', [
+  const publicPem = execFileSync(openssl(), [
     'x509',
     '-in',
     join(dir, 'cert.pem'),
@@ -90,6 +94,7 @@ export async function http3WireFixture({
       '--delay-ms',
       String(delayMs),
       ...(qpackDynamic ? ['--qpack-dynamic'] : []),
+      ...(largeBody ? ['--large-body'] : []),
       ...(reject ? ['--reject', reject] : []),
     ],
     { stdio: ['ignore', 'pipe', 'inherit'] },
@@ -156,6 +161,18 @@ export async function http3WireFixture({
     spki,
     events,
     datagrams,
+    // The server sees the tap's upstream port. Map it back to exactly one
+    // client instead of assuming the first QUIC datagram belongs to a probe.
+    datagramsFor(connection) {
+      const remote = events.find(
+        (e) => e.event === 'connection' && e.connection === connection,
+      )?.remote;
+      const client = [...upstreams].find(
+        ([, sock]) => remote === `127.0.0.1:${sock.address().port}`,
+      )?.[0];
+      if (!client) throw Error(`No UDP mapping for connection ${connection}`);
+      return datagrams.filter((d) => d.client === client).map((d) => d.data);
+    },
     waitFor,
     async close() {
       for (const upstream of upstreams.values()) upstream.close();

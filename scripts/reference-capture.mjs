@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import { join } from 'node:path';
-import { installedChromeVersion, launchReferenceChrome } from '../fixtures/chrome.mjs';
+import { launchReferenceChrome } from '../fixtures/chrome.mjs';
 import { normalizedClientHello, parseClientHello } from '../fixtures/clienthello.mjs';
 import { createClient, getRuntimeInfo, parseProfile } from '../packages/omreq/dist/index.mjs';
 
@@ -55,8 +55,10 @@ async function capture(run) {
     await new Promise((r) => server.close(r));
   }
 }
+let identity;
 const reference = await capture(async (url) => {
   const browser = await launchReferenceChrome({ headless: false });
+  identity = browser.identity;
   void browser.navigate(url).catch(() => {});
   return () => browser.close();
 });
@@ -79,7 +81,9 @@ const report = {
   capturedAt: new Date().toISOString(),
   scenario:
     'First connection to controlled loopback TCP listener; no TLS session, no external origin, no browser certificate bypass',
-  chromeVersion: installedChromeVersion(),
+  chromeVersion: identity.version,
+  browser: identity,
+  runId: process.env.OMREQ_QUALIFICATION_RUN,
   runtime: getRuntimeInfo(),
   reference: reference.parsed,
   candidate: candidate.parsed,

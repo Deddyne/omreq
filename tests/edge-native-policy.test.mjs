@@ -17,41 +17,40 @@ const custom = (mutate) => {
   return p;
 };
 
-test('L-01: a raw UTF-8 Location is decoded as UTF-8, other octets as Latin-1', async () => {
-  const seen = [];
-  const s = await fixture({
-    route(req, res) {
-      seen.push(req.url);
-      const raw = {
-        '/utf8': Buffer.from('/café?q=é', 'utf8').toString('latin1'),
-        '/latin1': '/café',
-      }[req.url];
-      if (raw !== undefined) {
-        res.writeHead(302, { location: raw });
-        res.end();
+for (const tls of [false, true])
+  test(`L-01: Location preserves raw path and query octets on ${tls ? 'H2' : 'H1'}`, async () => {
+    const cases = new Map([
+      ['/utf8', [Buffer.from('/café?q=é', 'utf8').toString('latin1'), '/caf%C3%A9?q=%C3%A9']],
+      ['/latin1', ['/caf\xe9?q=\xff', '/caf%E9?q=%FF']],
+      ['/mixed', ['/caf\xc3\xa9/\xe9?keep=%f0&q=\x80#fragment', '/caf%C3%A9/%E9?keep=%f0&q=%80']],
+      ['/escaped', ['/caf%E9?keep=a%20b', '/caf%E9?keep=a%20b']],
+    ]);
+    const seen = [];
+    const s = await fixture({
+      tls,
+      route(req, res) {
+        seen.push(req.url);
+        const item = cases.get(req.url);
+        if (item) res.writeHead(302, { location: item[0] });
+        res.end(item ? '' : 'ok');
         return true;
+      },
+    });
+    const c = createClient({ ca: s.ca });
+    try {
+      for (const [path, [, expected]] of cases) {
+        const res = await c.get(s.url + path);
+        assert.equal(res.httpVersion, tls ? '2' : '1.1');
+        assert.equal(res.url, s.url + expected);
+        assert.equal(res.redirects[0].toUrl, s.url + expected);
+        assert.equal(await res.text(), 'ok');
+        assert.deepEqual(seen.splice(0), [path, expected]);
       }
-      if (req.url.startsWith('/caf')) {
-        res.end('ok');
-        return true;
-      }
-      return false;
-    },
+    } finally {
+      await c.close();
+      await s.close();
+    }
   });
-  const c = createClient();
-  try {
-    const utf8 = await c.request(`${s.url}/utf8`);
-    assert.equal(utf8.url, `${s.url}/caf%C3%A9?q=%C3%A9`);
-    assert.equal(await utf8.text(), 'ok');
-    const latin1 = await c.request(`${s.url}/latin1`);
-    assert.equal(latin1.url, `${s.url}/caf%C3%A9`);
-    await latin1.text();
-    assert.deepEqual(seen, ['/utf8', '/caf%C3%A9?q=%C3%A9', '/latin1', '/caf%C3%A9']);
-  } finally {
-    await c.close();
-    await s.close();
-  }
-});
 
 test('L-02: a redirect that drops the body removes every request-body header', async () => {
   let final;

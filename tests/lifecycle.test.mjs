@@ -80,6 +80,7 @@ test('T21: lazy missing/mismatched native errors in isolated packages', async ()
   for (const kind of ['missing', 'mismatch', 'old-bridge', 'previous-bridge', 'linker']) {
     const dir = mkdtempSync(join(tmpdir(), 'omreq-loader-'));
     try {
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({ type: 'commonjs' }));
       cpSync(new URL('../packages/omreq/dist/', import.meta.url), join(dir, 'dist'), {
         recursive: true,
       });

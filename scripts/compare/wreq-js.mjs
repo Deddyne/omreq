@@ -1,11 +1,10 @@
 // omreq vs wreq-js 3.2.0 vs runtime fetch — wreq-js scenarios on one machine, server in a separate process.
 import { spawn } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
+import { dependency, output, withTrustedServer, wreqDir } from './local.mjs';
 
 const OMREQ = new URL('../../packages/omreq/dist/index.mjs', import.meta.url).href;
-const SCRATCH = process.env.WREQ_JS_DIR ?? new URL('.', import.meta.url).pathname;
-const WREQ = `${SCRATCH}/wreqjs-install/node_modules/wreq-js/dist/wreq-js.js`;
+const WREQ = dependency('wreq-js', wreqDir()).url;
 const runtime = process.versions.bun ? 'bun' : 'node';
 const DURATION = Number(process.env.DURATION_MS ?? 1500);
 const SAMPLES = Number(process.env.SAMPLES ?? 5);
@@ -55,7 +54,9 @@ if (process.argv[2] === '--cold') {
   } else if (engine === 'wreq-js') {
     const api = await import(WREQ);
     lap('importMs');
-    const s = await api.createSession(url.startsWith('https') ? { insecure: true } : {});
+    const s = await api.createSession(
+      url.startsWith('https') ? { trustStore: 'defaultPaths' } : {},
+    );
     lap('createMs');
     const r = await s.fetch(url);
     await r.arrayBuffer();
@@ -90,34 +91,19 @@ const child = (args) =>
   });
 
 // ---------------- parent ----------------
-const { execSync } = await import('node:child_process');
-const timeWait = () =>
-  Number(execSync('netstat -an -p tcp | grep -c TIME_WAIT || true').toString().trim());
-async function drain() {
-  for (let i = 0; i < 80 && timeWait() > 1000; i++) await new Promise((r) => setTimeout(r, 500));
-}
-const srv = spawn('node', [new URL('./server.mjs', import.meta.url).pathname], {
-  stdio: ['ignore', 'pipe', 'inherit'],
-});
-const info = await new Promise((resolve) => {
-  let buf = '';
-  srv.stdout.on('data', (d) => {
-    buf += d;
-    if (buf.includes('\n')) resolve(JSON.parse(buf));
-  });
-});
-const report = {
-  runtime,
-  version: process.versions.bun ?? process.versions.node,
-  durationMs: DURATION,
-  samples: SAMPLES,
-  cold: {},
-  warm: {},
-};
-try {
+await withTrustedServer(async (server) => {
+  const { info } = server;
+
+  const report = {
+    runtime,
+    version: process.versions.bun ?? process.versions.node,
+    durationMs: DURATION,
+    samples: SAMPLES,
+    cold: {},
+    warm: {},
+  };
   // ---- cold start ----
   for (const target of process.env.SKIP_COLD ? [] : ['plain', 'tls']) {
-    await drain();
     const url = `${info[target]}/small`;
     const engines = target === 'plain' ? ['omreq', 'wreq-js', 'fetch'] : ['omreq', 'wreq-js'];
     const acc = Object.fromEntries(engines.map((e) => [e, []]));
@@ -138,7 +124,7 @@ try {
   const omPlain = omreqApi.createClient();
   const omTls = omreqApi.createClient({ ca: info.ca });
   const wqPlain = await wreqApi.createSession();
-  const wqTls = await wreqApi.createSession({ insecure: true });
+  const wqTls = await wreqApi.createSession({ trustStore: 'defaultPaths' });
   const post = Buffer.alloc(32, 1);
   const check = (cond, msg) => {
     if (!cond) throw Error(msg);
@@ -281,7 +267,7 @@ try {
     for (const conc of sc.concurrency ?? [1, 20]) {
       const names = Object.keys(sc.engines);
       for (const n of names) await burst(() => sc.run(sc.engines[n]), conc, 400); // warmup
-      await drain();
+
       const rps = Object.fromEntries(names.map((n) => [n, []]));
       const errs = Object.fromEntries(names.map((n) => [n, { errors: 0, firstError: null }]));
       const lat = Object.fromEntries(names.map((n) => [n, []]));
@@ -317,8 +303,5 @@ try {
     }
   }
   await Promise.all([omPlain.close(), omTls.close(), wqPlain.close(), wqTls.close()]);
-} finally {
-  srv.kill();
-}
-writeFileSync(process.env.OUT ?? '/dev/stdout', JSON.stringify(report, null, 2));
-process.exit(0);
+  output(report);
+});

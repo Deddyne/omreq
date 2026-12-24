@@ -496,6 +496,53 @@ mod tests {
         out
     }
 
+    #[tokio::test]
+    async fn concurrent_https_discovery_sends_one_query_per_client() {
+        use super::super::{Http3, Mode};
+        let profile: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../profiles/chrome-159-windows.json"))
+                .unwrap();
+        let config = serde_json::from_value(serde_json::json!({
+            "maxActiveOperations":64, "maxQueuedOperations":64,
+            "maxActivePerOrigin":64, "maxConnections":64,
+            "maxConnectionsPerOrigin":64, "maxAggregateBufferedResponseBytes":1048576,
+            "connectMs":3000
+        }))
+        .unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let url = url::Url::parse("https://example.com/").unwrap();
+        for _ in 0..2 {
+            let mut h3 = Http3::new(
+                &profile["transport"]["http3"],
+                Mode::Auto,
+                &config,
+                Default::default(),
+            )
+            .unwrap();
+            h3.name_servers = vec![socket.local_addr().unwrap()];
+            let mut received = 0;
+            let mut message = [0; 512];
+            let queries =
+                futures_util::future::join_all((0..32).map(|_| h3.alternative(&url, None)));
+            tokio::pin!(queries);
+            let results = loop {
+                tokio::select! {
+                    results = &mut queries => break results,
+                    packet = socket.recv_from(&mut message) => {
+                        let (n,peer) = packet.unwrap();
+                        assert!(n > 12);
+                        received+=1;
+                        let id = u16::from_be_bytes([message[0],message[1]]);
+                        let reply = answer(id,&[0,1,0,0,1,0,3,2,b'h',b'3']);
+                        socket.send_to(&reply,peer).await.unwrap();
+                    }
+                }
+            };
+            assert_eq!(results, vec![Some(("example.com".to_owned(), 443)); 32]);
+            assert_eq!(received, 1, "UDP queries for 32 simultaneous misses");
+        }
+    }
+
     #[test]
     fn parses_h3_service_records() {
         // priority 1, target ".", alpn ["h3", "h2"], port 8443.

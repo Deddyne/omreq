@@ -49,32 +49,31 @@ jobs:
         env:
           UPSTREAM_RETRY: ${{ inputs.retry }}
         run: node scripts/upstream-check.mjs
-      # A new Chrome major needs a capture from a real Chrome (pnpm profile:new on a Mac).
+      # Capture each platform separately. Do not duplicate legacy macOS tickets.
       - if: steps.find.outputs.chrome != ''
         env:
           CHROME: ${{ steps.find.outputs.chrome }}
         run: |
-          major=$(jq -r .major <<<"$CHROME")
-          version=$(jq -r .version <<<"$CHROME")
-          profile=$(jq -r .profile <<<"$CHROME")
-          title="Capture a Chrome $major profile"
-          if gh issue list --label upstream --state all --limit 500 --json title |
-            jq -e --arg t "$title" 'any(.[]; .title == $t)' >/dev/null; then
-            echo "Issue already exists: $title"
-            exit 0
-          fi
-          gh issue create --label upstream --title "$title" --body-file - <<EOF
-          Chrome $version is the stable release on macOS. The newest bundled profile is \`profiles/chrome-$profile-macos.json\`.
+          existing=$(gh issue list --label upstream --state all --limit 500 --json title)
+          while read -r item; do
+            title=$(jq -r .title <<<"$item")
+            legacy=$(jq -r .legacy <<<"$item")
+            if jq -e --arg t "$title" --arg old "$legacy" 'any(.[]; .title == $t or .title == $old)' <<<"$existing" >/dev/null; then
+              echo "Issue already exists for $title"
+              continue
+            fi
+            os=$(jq -r .os <<<"$item")
+            version=$(jq -r .version <<<"$item")
+            profile=$(jq -r .profile <<<"$item")
+            fraction=$(jq -r .fraction <<<"$item")
+            gh issue create --label upstream --title "$title" --body-file - <<EOF
+          Chrome $version is rolling out to $os on the stable channel (reported fraction $fraction in one group).
+          The newest bundled profile for $os is $profile.
 
-          On a Mac with Chrome $major installed:
-
-          \`\`\`bash
-          pnpm build
-          pnpm profile:new
-          \`\`\`
-
-          \`profile:new\` captures Chrome against local fixtures, writes \`profiles/chrome-$major-macos.json\` and the references in \`fixtures/references/chrome$major/\`, and qualifies them. Commit those with the regenerated docs (\`pnpm docs:llms\`).
+          On $os with that version installed, run pnpm build and pnpm profile:new.
+          Include the matched profile, references and regenerated docs (pnpm docs:llms).
           EOF
+          done < <(jq -c '.[]' <<<"$CHROME")
 
   prepare:
     name: prepare (${{ matrix.update.id }})
@@ -183,23 +182,10 @@ jobs:
         continue-on-error: true
         run: |
           { pnpm test:transport && node scripts/notices.mjs --check; } 2>&1 | tee "$LOGS/transport.log"
-      # Qualification drives the installed Chrome and needs the exact version the newest
-      # profile was captured from.
+      # Only an exact installed build on the runner OS and architecture qualifies.
       - id: chrome
-        if: steps.build.outcome == 'success' && runner.os == 'macOS'
-        run: |
-          node --input-type=module -e "
-            import { execFileSync } from 'node:child_process';
-            import { readFileSync } from 'node:fs';
-            import { latestChrome } from './scripts/profile-catalog.mjs';
-            const entry = latestChrome('macos') ?? latestChrome();
-            const wanted = JSON.parse(readFileSync(entry.path, 'utf8')).target.version;
-            let installed = 'none';
-            try {
-              installed = execFileSync('defaults', ['read', '/Applications/Google Chrome.app/Contents/Info', 'CFBundleShortVersionString'], { encoding: 'utf8' }).trim();
-            } catch {}
-            console.log(installed === wanted ? 'match=true\nprofile=' + entry.name : 'match=false\nnote=runner Chrome ' + installed + ', profile ' + wanted);
-          " | tee -a "$GITHUB_OUTPUT"
+        if: steps.build.outcome == 'success' && (runner.os == 'macOS' || runner.os == 'Windows')
+        run: node scripts/runner-chrome.mjs | tee -a "$GITHUB_OUTPUT"
       - id: qualify
         if: steps.chrome.outputs.match == 'true'
         continue-on-error: true

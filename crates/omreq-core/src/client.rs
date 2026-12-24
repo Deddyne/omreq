@@ -3,6 +3,7 @@ use crate::{
     budget::{BufferBudget, BytePool},
     connections::Connections,
     cookies::CookieJar,
+    diagnostics::{Fallback, Protocol, Tracker},
     error::{Error, Result, lock},
     profile::Profile,
     redirect::{self, Hop, Mode as RedirectMode},
@@ -274,6 +275,10 @@ impl ClientConfig {
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RequestConfig {
+    #[serde(default)]
+    pub diagnostics: bool,
+    pub max_connect_attempts: Option<u32>,
+    pub max_extra_http_attempts: Option<u32>,
     pub url: String,
     pub method: String,
     pub headers: Vec<(String, String)>,
@@ -387,6 +392,7 @@ struct Download {
 /// Response headers plus, for small bodies of known length, the whole body.
 /// `body` is `Some` only when the operation already reached EOF and finished.
 pub struct Executed {
+    pub diagnostics: Option<String>,
     pub meta: ResponseMeta,
     pub body: Option<Vec<u8>>,
 }
@@ -631,9 +637,15 @@ impl http_body::Body for ReplayBody {
     }
 }
 /// One header policy shared by every hop of an operation.
-struct SharedHeaderPolicy(Arc<crate::profile_headers::HeaderPolicy>);
+struct SharedHeaderPolicy(
+    Arc<crate::profile_headers::HeaderPolicy>,
+    Option<Arc<Tracker>>,
+);
 impl wreq_proto::ext::OnPreserveHeaderCallback for SharedHeaderPolicy {
     fn call(&self, headers: &mut HeaderMap) {
+        if let Some(tracker) = &self.1 {
+            tracker.submitted(Protocol::Http2);
+        }
         self.0.call(headers);
     }
     fn call_visit(
@@ -641,6 +653,9 @@ impl wreq_proto::ext::OnPreserveHeaderCallback for SharedHeaderPolicy {
         headers: &mut HeaderMap,
         dst: &mut dyn FnMut(&dyn AsRef<[u8]>, &HeaderValue),
     ) {
+        if let Some(tracker) = &self.1 {
+            tracker.submitted(Protocol::Http1);
+        }
         self.0.call_visit(headers, dst);
     }
 }
@@ -728,7 +743,9 @@ impl CoreClient {
             config.max_active_operations,
             Some(scheduler.clone()),
         );
+        let resolver = crate::resolver::Resolver::default();
         let mut builder = Client::builder()
+            .dns_resolver(resolver.clone())
             .emulation(emulation)
             .socket_observer(Arc::new(connections.clone()))
             // Environment and system proxies are never applied implicitly.
@@ -790,7 +807,7 @@ impl CoreClient {
             }
             _ => None,
         }
-        .map(|mode| crate::h3::Http3::new(http3_profile, mode, &config).map(Arc::new))
+        .map(|mode| crate::h3::Http3::new(http3_profile, mode, &config, resolver).map(Arc::new))
         .transpose()?;
         match profile.effective["transport"]["httpVersion"].as_str() {
             Some("1.1") => builder = builder.http1_only(),
@@ -1223,21 +1240,47 @@ impl Operation {
                 "Operation already started",
             ));
         }
-        let result = match prepare() {
-            Ok((config, body)) => self.execute_inner(owner, config, body).await,
-            Err(error) => Err(error),
-        };
-        if let Err(e) = &result {
-            self.finish(Some(e.clone()));
-            return Err(self.error());
+        let (config, body) = prepare().map_err(|error| {
+            self.finish(Some(error));
+            self.error()
+        })?;
+        let collect = config.diagnostics;
+        let tracker = (collect
+            || config.max_connect_attempts.is_some()
+            || config.max_extra_http_attempts.is_some())
+        .then(|| {
+            Arc::new(Tracker::new(
+                self.opened_at,
+                collect,
+                config.max_connect_attempts,
+                config.max_extra_http_attempts,
+            ))
+        });
+        let result = self
+            .execute_inner(owner, config, body, tracker.as_ref())
+            .await;
+        match result {
+            Ok(mut executed) => {
+                if let Some(tracker) = tracker.filter(|_| collect) {
+                    executed.diagnostics =
+                        Some(serde_json::to_string(&tracker.snapshot()).expect("diagnostics"));
+                }
+                Ok(executed)
+            }
+            Err(error) => {
+                self.finish(Some(error));
+                let mut error = self.error();
+                error.diagnostics = tracker.filter(|_| collect).map(|t| Box::new(t.snapshot()));
+                Err(error)
+            }
         }
-        result
     }
     async fn execute_inner(
         self: &Arc<Self>,
         owner: Arc<ClientInner>,
         config: RequestConfig,
         body: Option<Vec<u8>>,
+        tracker: Option<&Arc<Tracker>>,
     ) -> Result<Executed> {
         if self.terminal.load(Ordering::SeqCst) {
             return Err(self.error());
@@ -1393,11 +1436,13 @@ impl Operation {
             });
         }
         let queue_deadline = self.opened_at + Duration::from_millis(config.queue_ms);
-        self.wait_for_admission(queue_deadline).await?;
+        self.wait_for_admission(queue_deadline, tracker).await?;
         let transport = lock(&owner.transport).clone().ok_or_else(|| self.error())?;
         // Bytes clones share the immutable native snapshot across hops.
         let mut replay_body = body.map(Bytes::from);
         let mut streaming = config.streaming;
+        // A transport fallback can start another upload even without a redirect.
+        let mut upload_epoch = 0;
         let mut redirects = Vec::new();
         // The original header order is fixed for the whole chain; build the
         // policy once instead of on every hop.
@@ -1463,7 +1508,14 @@ impl Operation {
                     request = request.body(body);
                 }
                 let mut raw: http::Request<Body> = request.build().map_err(Error::from)?.into();
-                wreq_proto::ext::on_preserve_header(&mut raw, SharedHeaderPolicy(policy.clone()));
+                if let Some(tracker) = tracker {
+                    raw.extensions_mut()
+                        .insert(tracker.clone() as Arc<dyn wreq::socket::DialObserver>);
+                }
+                wreq_proto::ext::on_preserve_header(
+                    &mut raw,
+                    SharedHeaderPolicy(policy.clone(), tracker.cloned()),
+                );
                 Ok(raw)
             };
             let replay = |progress: &Arc<SendProgress>| {
@@ -1474,36 +1526,39 @@ impl Operation {
                     })
                 })
             };
-            let (raw_req, mut progress) = if streaming {
-                let (body, hop) =
-                    self.start_upload_hop(redirects.len() as u32 + 1, config.body_length)?;
-                (build(Some(body))?, Some(hop.progress.clone()))
-            } else if replay_body.is_some() {
-                let progress = SendProgress::new();
-                if replay_body.as_ref().is_some_and(Bytes::is_empty) {
-                    progress.done.cancel();
+            let mut prepare = || -> Result<_> {
+                if streaming {
+                    upload_epoch += 1;
+                    let (body, hop) = self.start_upload_hop(upload_epoch, config.body_length)?;
+                    Ok((build(Some(body))?, Some(hop.progress.clone())))
+                } else if replay_body.is_some() {
+                    let progress = SendProgress::new();
+                    if replay_body.as_ref().is_some_and(Bytes::is_empty) {
+                        progress.done.cancel();
+                    }
+                    Ok((build(replay(&progress))?, Some(progress)))
+                } else {
+                    Ok((build(None)?, None))
                 }
-                (build(replay(&progress))?, Some(progress))
-            } else {
-                (build(None)?, None)
             };
+            let (raw_req, progress) = prepare()?;
             let mut raw = Some(raw_req);
-            // HTTP/3 when the origin offers it; the QUIC handshake counts toward the
-            // headers deadline like a TCP connect. On fallback after an unprocessed
-            // HTTP/3 attempt, rebuild both the replay body and a fresh `SendProgress`
-            // so TCP upload/headers timers start cleanly.
+            // Keep the dispatch deadline alive across QUIC and TCP. A second upload gets
+            // its own idle watchdog but cannot extend the original headers deadline.
+            let deadline =
+                send_deadline(progress.clone(), config.headers_ms, config.upload_idle_ms);
+            tokio::pin!(deadline);
+            let mut replay_progress = None;
             let mut h3_response = None;
             if let Some(h3) = &owner.http3 {
-                let h3_deadline =
-                    send_deadline(progress.clone(), config.headers_ms, config.upload_idle_ms);
                 let h3_send = async {
                     for attempt in 1..=2 {
-                        let Some(connection) = h3.connection(&current).await? else {
+                        let Some(connection) = h3.connection(&current, tracker).await? else {
                             return Ok(None);
                         };
                         let request = raw.take().expect("HTTP/3 request");
                         match h3
-                            .send(&connection, request, |headers| policy.order_h2(headers))
+                            .send(connection, request, |headers| policy.order_h2(headers))
                             .await
                         {
                             Ok(response) => return Ok(Some(response)),
@@ -1513,58 +1568,78 @@ impl Operation {
                                 if attempt == 2 && !h3.falls_back() {
                                     return Err(error);
                                 }
+                                if attempt == 2
+                                    && let Some(t) = tracker
+                                {
+                                    t.fallback(Fallback::NotSent);
+                                }
                                 raw = Some(*request);
                             }
-                            // Like Chromium, a request the server did not process goes over
-                            // TCP and HTTP/3 to the origin is marked broken for a while.
-                            Err(crate::h3::SendError::Unprocessed(_))
+                            Err(failure)
                                 if h3.falls_back()
-                                    && !streaming
+                                    && failure
+                                        .can_fallback(&method, !streaming || config.replayable)
                                     && !owner.closed.load(Ordering::SeqCst) =>
                             {
-                                h3.mark_broken(&current);
-                                if replay_body.is_some() {
-                                    let fresh = SendProgress::new();
-                                    if replay_body.as_ref().is_some_and(Bytes::is_empty) {
-                                        fresh.done.cancel();
-                                    }
-                                    raw = Some(build(replay(&fresh))?);
-                                    progress = Some(fresh);
-                                } else {
-                                    raw = Some(build(None)?);
+                                if let Some(t) = tracker {
+                                    t.check_replay()?;
+                                    t.fallback(match failure {
+                                        crate::h3::SendError::Rejected(_) => Fallback::Rejected,
+                                        _ => Fallback::Idempotent,
+                                    });
                                 }
+                                h3.mark_broken(&current);
+                                if streaming {
+                                    if let Some(hop) = self.stop_upload_hop() {
+                                        hop.abort.cancel();
+                                    }
+                                } else if let Some(progress) = &progress {
+                                    progress.done.cancel();
+                                }
+                                let (retry, watchdog) = prepare()?;
+                                raw = Some(retry);
+                                replay_progress = watchdog;
                                 return Ok(None);
                             }
-                            Err(failure) => return Err(failure.into_error()),
+                            Err(failure) => return Err(failure.into_error(&method)),
                         }
                     }
                     Ok(None)
                 };
                 h3_response = tokio::select! { biased;
                     _ = self.token.cancelled() => return Err(self.error()),
-                    phase = h3_deadline => return Err(self.timeout(phase)),
+                    phase = &mut deadline => return Err(self.timeout(phase)),
                     r = h3_send => r?
                 };
             }
             let response = match h3_response {
                 Some(response) => response,
                 None => {
-                    let deadline =
-                        send_deadline(progress.clone(), config.headers_ms, config.upload_idle_ms);
                     let request = raw.take().expect("TCP fallback request");
                     let tcp_send = async {
                         transport
                             .execute(wreq::Request::from(request))
                             .await
-                            .map_err(Error::from)
+                            .map_err(|e| {
+                                let error = Error::from(e);
+                                match tracker {
+                                    Some(t) => t.tcp_error(error),
+                                    None => error,
+                                }
+                            })
                     };
                     tokio::select! { biased;
                         _ = self.token.cancelled() => return Err(self.error()),
-                        phase = deadline => return Err(self.timeout(phase)),
+                        phase = &mut deadline => return Err(self.timeout(phase)),
+                        phase = send_deadline(replay_progress.clone(), config.headers_ms, config.upload_idle_ms),
+                            if replay_progress.is_some() => return Err(self.timeout(phase)),
                         r = tcp_send => r?
                     }
                 }
             };
+            if let Some(t) = tracker {
+                t.headers();
+            }
             if let Some(h3) = &owner.http3 {
                 h3.observe(&current, response.headers());
             }
@@ -1649,6 +1724,9 @@ impl Operation {
                 current.origin() != next.origin(),
                 drop_body,
             );
+            if let Some(t) = tracker {
+                t.redirect();
+            }
             redirects.push(Hop {
                 status: response.status().as_u16(),
                 from_url: current.to_string(),
@@ -1671,6 +1749,7 @@ impl Operation {
                 self.ticket.move_to(next.origin().ascii_serialization())?;
                 self.wait_for_admission(
                     Instant::now() + Duration::from_millis(config.hop_queue_ms),
+                    tracker,
                 )
                 .await?;
             }
@@ -1780,6 +1859,7 @@ impl Operation {
                 drop(download);
                 self.finish(None);
                 return Ok(Executed {
+                    diagnostics: None,
                     meta,
                     body: Some(collected),
                 });
@@ -1797,9 +1877,27 @@ impl Operation {
             self.headers_ready.store(true, Ordering::SeqCst);
         }
         self.arm_consumer_timer(config.consumer_idle_ms);
-        Ok(Executed { meta, body: None })
+        Ok(Executed {
+            diagnostics: None,
+            meta,
+            body: None,
+        })
     }
-    async fn wait_for_admission(&self, deadline: Instant) -> Result<()> {
+    async fn wait_for_admission(
+        &self,
+        deadline: Instant,
+        tracker: Option<&Arc<Tracker>>,
+    ) -> Result<()> {
+        let Some(tracker) = tracker else {
+            return self.admit(deadline).await;
+        };
+        let start = Instant::now();
+        let result = self.admit(deadline).await;
+        tracker.queued(start.elapsed());
+        result
+    }
+
+    async fn admit(&self, deadline: Instant) -> Result<()> {
         self.phase.store(PHASE_QUEUE, Ordering::SeqCst);
         if self.terminal.load(Ordering::SeqCst) {
             return Err(self.error());
@@ -2273,6 +2371,7 @@ impl Operation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     fn client() -> CoreClient {
         CoreClient::new(
             &Profile::parse(include_str!("../../../profiles/neutral.json")).unwrap(),

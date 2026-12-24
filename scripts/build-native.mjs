@@ -3,9 +3,11 @@ import { createHash } from 'node:crypto';
 import { copyFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { cargoBuild, cPathMap } from './cargo.mjs';
 import { currentTarget } from './native-target.mjs';
 
 const target = currentTarget();
+const cargo = cargoBuild();
 const windows = process.platform === 'win32';
 execFileSync(process.execPath, ['scripts/verify-transport.mjs'], { stdio: 'inherit' });
 execFileSync(process.execPath, ['scripts/verify-cookies.mjs'], { stdio: 'inherit' });
@@ -24,9 +26,7 @@ const prefixes = [
 ];
 const rustflags = prefixes.map(([from, to]) => `--remap-path-prefix=${from}=${to}`);
 // MSVC does not understand -ffile-prefix-map; C paths stay in Windows builds.
-const cflags = windows
-  ? ''
-  : prefixes.map(([from, to]) => `-ffile-prefix-map=${from}=${to}`).join(' ');
+const cflags = windows ? '' : prefixes.map(cPathMap).join(' ');
 // Linux: link BoringSSL's C++ runtime statically so the binary only needs glibc.
 // btls-sys emits a dynamic -lstdc++ unless told otherwise; -bundle defers the
 // lookup to the final link, where gcc finds its own libstdc++.a.
@@ -34,7 +34,7 @@ const linux = process.platform === 'linux';
 execFileSync('cargo', ['build', '--release', '--locked', '-p', 'omreq-napi'], {
   stdio: 'inherit',
   env: {
-    ...process.env,
+    ...cargo.env,
     CARGO_ENCODED_RUSTFLAGS: rustflags.join('\x1f'),
     ...(linux ? { BORING_BSSL_RUST_CPPLIB: 'static:-bundle=stdc++' } : {}),
     ...(cflags
@@ -47,7 +47,7 @@ execFileSync('cargo', ['build', '--release', '--locked', '-p', 'omreq-napi'], {
 });
 const binary = `${target.dir}/omreq.node`;
 const staged = `${binary}.staging`;
-copyFileSync(`target/release/${target.library}`, staged);
+copyFileSync(join(cargo.target, 'release', target.library), staged);
 if (process.platform === 'darwin') {
   execFileSync('install_name_tool', ['-id', '@rpath/omreq.node', staged]);
   execFileSync('codesign', ['--force', '--sign', '-', '--timestamp=none', staged], {
@@ -100,6 +100,7 @@ const manifest = {
   cmake: run('cmake', ['--version'])?.split('\n')[0] ?? null,
   dependencyGraph: JSON.parse(
     execFileSync('cargo', ['metadata', '--locked', '--format-version', '1'], {
+      env: cargo.env,
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024,
     }),

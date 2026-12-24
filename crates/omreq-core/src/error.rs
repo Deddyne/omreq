@@ -13,6 +13,8 @@ pub struct Error {
     pub code: String,
     pub phase: String,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) diagnostics: Option<Box<crate::diagnostics::Snapshot>>,
 }
 impl Error {
     pub fn new(code: &str, phase: &str, message: &str) -> Self {
@@ -20,6 +22,7 @@ impl Error {
             code: code.into(),
             phase: phase.into(),
             message: message.into(),
+            diagnostics: None,
         }
     }
     pub fn wire(&self) -> String {
@@ -33,6 +36,16 @@ impl Error {
         let mut source = std::error::Error::source(&e);
         let mut tls_error = e.is_tls();
         while let Some(cause) = source {
+            // The socket observer refuses queued connects before operations
+            // are cancelled. Its typed error may win that race through wreq.
+            if let Some(error) = cause.downcast_ref::<Self>()
+                && matches!(
+                    error.code.as_str(),
+                    "ERR_CLIENT_CLOSED" | "ERR_ATTEMPT_LIMIT"
+                )
+            {
+                return error.clone();
+            }
             if cause.is::<btls::ssl::Error>() || cause.is::<btls::error::ErrorStack>() {
                 tls_error = true;
             }

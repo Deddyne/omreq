@@ -17,6 +17,7 @@ const require = createRequire(new URL('../packages/omreq/dist/index.js', import.
 
 function isolated(stub) {
   const dir = mkdtempSync(join(tmpdir(), 'omreq-loader-policy-'));
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ type: 'commonjs' }));
   cpSync(new URL('../packages/omreq/dist/', import.meta.url), join(dir, 'dist'), {
     recursive: true,
   });

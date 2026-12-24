@@ -12,6 +12,7 @@ export {
   type RequestOptions,
   type Timeouts,
 } from './client.js';
+export type { FallbackReason, RequestDiagnostics, SubmissionProtocol } from './diagnostics.js';
 export { type ErrorPhase, isOmreqError, OmreqError } from './errors.js';
 export { type HeaderInput, type HeadersMode, ResponseHeaders } from './headers.js';
 export { getRuntimeInfo, type ProfileCheck } from './native.js';

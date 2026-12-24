@@ -6,8 +6,12 @@
 
 mod conn;
 mod dns;
+#[cfg(test)]
+mod handshake_lab;
+mod pool;
 pub(crate) mod profile;
 mod qpack;
+mod socket;
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -22,12 +26,14 @@ use std::{
 use btls::x509::{X509, store::X509StoreBuilder};
 use http::{HeaderMap, HeaderName, HeaderValue};
 use quic::{ClientConfig, ConnectionId, Endpoint, EndpointConfig, crypto::btls::QuicClientConfig};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use self::{conn::H3Connection, profile::Http3Profile};
+use crate::diagnostics::{Fallback, Tracker};
 use crate::error::{Error, Result, lock};
+use crate::resolver::{Lookups, Resolver};
 
 /// How long an origin whose QUIC handshake failed is not tried again (Chromium starts at 5 min).
 const BROKEN_FOR: Duration = Duration::from_secs(300);
@@ -54,7 +60,11 @@ struct Alternative {
     expires: Instant,
 }
 
-type Slot = Arc<tokio::sync::Mutex<Option<Arc<H3Connection>>>>;
+pub(crate) struct LeasedConnection {
+    tracker: Option<Arc<Tracker>>,
+    connection: Arc<H3Connection>,
+    lease: pool::Lease,
+}
 type HttpsEndpoint = (Option<String>, u16);
 type HttpsRecordCache = HashMap<String, (Instant, Option<HttpsEndpoint>)>;
 
@@ -62,16 +72,38 @@ type HttpsRecordCache = HashMap<String, (Instant, Option<HttpsEndpoint>)>;
 pub(crate) enum SendError {
     /// No stream could be opened: the request was not sent and is handed back.
     NotSent(Error, Box<http::Request<wreq::Body>>),
-    /// The connection failed or the server rejected the request before responding; the
-    /// request may be sent again.
-    Unprocessed(Error),
+    /// The peer explicitly guaranteed non-processing (RFC 9114 §4.1.1).
+    Rejected(Error),
+    /// Some request bytes may have been delivered before the connection failed.
+    Ambiguous(Error),
+    /// A timeout, an invalid response or a response already in progress.
     Failed(Error),
 }
 
 impl SendError {
-    pub(crate) fn into_error(self) -> Error {
+    fn may_replay(&self, method: &http::Method) -> bool {
         match self {
-            Self::NotSent(error, _) | Self::Unprocessed(error) | Self::Failed(error) => error,
+            Self::Rejected(_) => true,
+            Self::Ambiguous(_) => method.is_idempotent(),
+            Self::NotSent(..) | Self::Failed(_) => false,
+        }
+    }
+
+    pub(crate) fn can_fallback(&self, method: &http::Method, replayable: bool) -> bool {
+        replayable && self.may_replay(method)
+    }
+
+    pub(crate) fn into_error(self, method: &http::Method) -> Error {
+        match self {
+            Self::Ambiguous(_) if !method.is_idempotent() => Error::new(
+                "ERR_DELIVERY_UNKNOWN",
+                "headers",
+                "HTTP/3 connection lost after sending the request. The server may have processed it. The request was not retried.",
+            ),
+            Self::NotSent(error, _)
+            | Self::Rejected(error)
+            | Self::Ambiguous(error)
+            | Self::Failed(error) => error,
         }
     }
 }
@@ -81,12 +113,14 @@ pub(crate) struct Http3 {
     tls: QuicClientConfig,
     mode: Mode,
     connect_timeout: Duration,
-    max_connections: usize,
+    pool: pool::Pool,
+    sockets: Arc<Semaphore>,
     resolve: BTreeMap<String, Vec<IpAddr>>,
     name_servers: Vec<SocketAddr>,
-    pool: Mutex<HashMap<String, Slot>>,
     alt_svc: Mutex<HashMap<String, Alternative>>,
-    https_records: Mutex<HttpsRecordCache>,
+    https_records: Arc<Mutex<HttpsRecordCache>>,
+    https_lookups: Lookups<Option<HttpsEndpoint>>,
+    resolver: Resolver,
     broken: Mutex<HashMap<String, Instant>>,
     closed: CancellationToken,
     handshakes: AtomicUsize,
@@ -152,6 +186,7 @@ impl Http3 {
         http3: &serde_json::Value,
         mode: Mode,
         config: &crate::client::ClientConfig,
+        resolver: Resolver,
     ) -> Result<Self> {
         let profile = Arc::new(Http3Profile::new(http3));
         let store = roots(
@@ -165,12 +200,14 @@ impl Http3 {
             tls,
             mode,
             connect_timeout: conn::handshake_timeout(config.connect_ms),
-            max_connections: config.max_connections.max(1),
+            pool: pool::Pool::new(config.max_connections.max(1)),
+            sockets: Arc::new(Semaphore::new(config.max_connections.max(1))),
             resolve: config.resolve.clone(),
             name_servers: dns::system_name_servers(),
-            pool: Mutex::new(HashMap::new()),
             alt_svc: Mutex::new(HashMap::new()),
-            https_records: Mutex::new(HashMap::new()),
+            https_records: Arc::default(),
+            https_lookups: Lookups::default(),
+            resolver,
             broken: Mutex::new(HashMap::new()),
             closed: CancellationToken::new(),
             handshakes: AtomicUsize::new(0),
@@ -206,6 +243,10 @@ impl Http3 {
             Some(Some(alternative)) => {
                 let mut cache = lock(&self.alt_svc);
                 if cache.len() >= MAX_HOSTS {
+                    let now = Instant::now();
+                    cache.retain(|_, alternative| alternative.expires > now);
+                }
+                if cache.len() >= MAX_HOSTS {
                     cache.clear();
                 }
                 cache.insert(origin, alternative);
@@ -219,7 +260,11 @@ impl Http3 {
     }
 
     /// Where HTTP/3 to this URL's origin is offered, if anywhere.
-    async fn alternative(&self, url: &Url) -> Option<(String, u16)> {
+    async fn alternative(
+        &self,
+        url: &Url,
+        tracker: Option<&Arc<Tracker>>,
+    ) -> Option<(String, u16)> {
         let host = url.host_str()?.to_owned();
         let port = url.port_or_known_default()?;
         if self.mode == Mode::Only {
@@ -228,6 +273,9 @@ impl Http3 {
         let origin = url.origin().ascii_serialization();
         let now = Instant::now();
         if self.is_broken(&origin) {
+            if let Some(t) = tracker {
+                t.fallback(Fallback::Backoff);
+            }
             return None;
         }
         let resolved_pin = self.resolve.contains_key(&host.to_ascii_lowercase());
@@ -261,26 +309,39 @@ impl Http3 {
             Some((expires, endpoint)) if expires > now => endpoint,
             _ => {
                 let timeout = DNS_TIMEOUT.min(self.connect_timeout);
-                let record = dns::lookup(&self.name_servers, &host, timeout).await;
-                let (ttl, endpoint) = match record {
-                    Some(record) => (
-                        record.ttl.clamp(60, 3600),
-                        record.h3_port.map(|p| (record.target, p)),
-                    ),
-                    None => (60, None),
-                };
-                let mut cache = lock(&self.https_records);
-                if cache.len() >= MAX_HOSTS {
-                    cache.clear();
-                }
-                cache.insert(
-                    host.clone(),
-                    (
-                        Instant::now() + Duration::from_secs(u64::from(ttl)),
-                        endpoint.clone(),
-                    ),
-                );
-                endpoint
+                let servers = self.name_servers.clone();
+                let cache = self.https_records.clone();
+                let name = host.clone();
+                self.https_lookups
+                    .run(&host, async move {
+                        // Another miss may have filled the cache before we joined.
+                        if let Some((expires, endpoint)) = lock(&cache).get(&name).cloned()
+                            && expires > Instant::now()
+                        {
+                            return endpoint;
+                        }
+                        let record = dns::lookup(&servers, &name, timeout).await;
+                        let (ttl, endpoint) = match record {
+                            Some(record) => (
+                                record.ttl.clamp(60, 3600),
+                                record.h3_port.map(|p| (record.target, p)),
+                            ),
+                            None => (60, None),
+                        };
+                        let mut cache = lock(&cache);
+                        if cache.len() >= MAX_HOSTS {
+                            cache.clear();
+                        }
+                        cache.insert(
+                            name,
+                            (
+                                Instant::now() + Duration::from_secs(u64::from(ttl)),
+                                endpoint.clone(),
+                            ),
+                        );
+                        endpoint
+                    })
+                    .await
             }
         };
         h3_endpoint.map(|(target, p)| (target.unwrap_or(host), p))
@@ -310,32 +371,20 @@ impl Http3 {
         self.mode == Mode::Auto
     }
 
-    /// Drops pool slots that hold no open connection and no waiter, and expired entries.
-    fn prune(&self) {
-        let now = Instant::now();
-        lock(&self.pool).retain(|_, slot| {
-            Arc::strong_count(slot) > 1
-                || slot
-                    .try_lock()
-                    .map_or(true, |s| s.as_ref().is_some_and(|c| c.is_usable()))
-        });
-        lock(&self.alt_svc).retain(|_, alternative| alternative.expires > now);
-        lock(&self.broken).retain(|_, until| *until > now);
-    }
-
     /// An HTTP/3 connection for the URL's origin, reused when one is open. `Ok(None)` means the
-    /// request should go over TCP.
+    /// request should go over TCP. A lease lasts until the response body is released.
     pub(crate) async fn connection(
         self: &Arc<Self>,
         url: &Url,
-    ) -> Result<Option<Arc<H3Connection>>> {
+        tracker: Option<&Arc<Tracker>>,
+    ) -> Result<Option<LeasedConnection>> {
         if self.closed.is_cancelled() {
             return Err(Error::new("ERR_CLIENT_CLOSED", "queue", "Client is closed"));
         }
         if url.scheme() != "https" {
             return Ok(None);
         }
-        let Some((host, port)) = self.alternative(url).await else {
+        let Some((host, port)) = self.alternative(url, tracker).await else {
             return Ok(None);
         };
         if self.closed.is_cancelled() {
@@ -343,57 +392,59 @@ impl Http3 {
         }
         let origin = url.origin().ascii_serialization();
         let key = format!("{origin} {host}:{port}");
-        let slot = {
-            let pool = lock(&self.pool);
-            pool.get(&key).cloned()
-        };
-        let slot = match slot {
-            Some(slot) => slot,
-            None => {
-                self.prune();
-                let mut pool = lock(&self.pool);
-                if self.closed.is_cancelled() {
-                    return Err(Error::new("ERR_CLIENT_CLOSED", "queue", "Client is closed"));
+        // Check before reserving a new origin. A reuse-only operation must
+        // never evict another origin's connection to make room for a dial.
+        let lease = if let Some(t) = tracker
+            && let Err(error) = t.check_connect()
+        {
+            match self.pool.existing(&key, &self.closed)? {
+                Some(lease) => lease,
+                None if self.mode == Mode::Auto => {
+                    t.fallback(Fallback::ConnectLimit);
+                    return Ok(None);
                 }
-                if !pool.contains_key(&key) && pool.len() >= self.max_connections {
-                    // Evict an idle slot so QUIC UDP sockets remain bounded by `maxConnections`.
-                    let victim = pool
-                        .iter()
-                        .find(|(_, s)| Arc::strong_count(s) == 1 && s.try_lock().is_ok())
-                        .map(|(k, _)| k.clone());
-                    if let Some(victim) = victim
-                        && let Some(evicted) = pool.remove(&victim)
-                        && let Ok(guard) = evicted.try_lock()
-                        && let Some(conn) = guard.as_ref()
-                    {
-                        conn.close();
-                    }
-                }
-                pool.entry(key).or_default().clone()
+                None => return Err(error),
             }
+        } else if let Some(lease) = self.pool.acquire(&key, self.mode, &self.closed).await? {
+            lease
+        } else {
+            if let Some(t) = tracker {
+                t.fallback(Fallback::Capacity);
+            }
+            // Local pressure says nothing about the origin's HTTP/3 support.
+            return Ok(None);
         };
-        let mut guard = slot.lock_owned().await;
+        let mut guard = lease.lock().await;
         if self.closed.is_cancelled() {
             return Err(Error::new("ERR_CLIENT_CLOSED", "queue", "Client is closed"));
         }
         if let Some(connection) = guard.as_ref()
             && connection.is_usable()
         {
-            return Ok(Some(connection.clone()));
+            return Ok(Some(LeasedConnection {
+                connection: connection.clone(),
+                tracker: tracker.cloned(),
+                lease,
+            }));
         }
         // A request that waited on another one's failed handshake does not repeat it.
         if self.mode == Mode::Auto && self.is_broken(&origin) {
+            if let Some(t) = tracker {
+                t.fallback(Fallback::Backoff);
+            }
             return Ok(None);
         }
         *guard = None;
-        // The handshake runs to its end in its own task, holding the slot, so a request that
-        // is abandoned meanwhile still leaves the outcome for the requests after it — while
-        // `Http3::close()` cancels it promptly and awaits its completion.
+        // Automatic discovery shares the outcome of an ongoing handshake even
+        // if the initiating request is dropped. Strict mode owns its attempt.
+        let abandoned = CancellationToken::new();
+        let _cancel_on_drop = abandoned.clone().drop_guard();
         let this = self.clone();
         let url = url.clone();
         self.handshakes.fetch_add(1, Ordering::SeqCst);
         let handshake_guard = HandshakeGuard(self.clone());
-        let task = tokio::spawn(async move {
+        let tracker = tracker.cloned();
+        let handshake = async move {
             let _handshake = handshake_guard;
             let server_name = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
             let outcome = tokio::select! {
@@ -401,10 +452,16 @@ impl Http3 {
                 _ = this.closed.cancelled() => {
                     return Err(Error::new("ERR_CLIENT_CLOSED", "queue", "Client is closed"));
                 }
-                outcome = this.connect(server_name, &host, port) => outcome,
+                outcome = this.connect(server_name, &host, port, &abandoned, tracker.as_deref()) => outcome,
             };
             match outcome {
-                Ok(connection) => {
+                Ok(None) => {
+                    if let Some(t) = &tracker {
+                        t.fallback(Fallback::Capacity);
+                    }
+                    Ok(None)
+                }
+                Ok(Some(connection)) => {
                     *guard = Some(connection.clone());
                     if this.closed.is_cancelled() {
                         *guard = None;
@@ -412,16 +469,33 @@ impl Http3 {
                         return Err(Error::new("ERR_CLIENT_CLOSED", "queue", "Client is closed"));
                     }
                     lock(&this.broken).remove(&url.origin().ascii_serialization());
-                    Ok(Some(connection))
+                    Ok(Some(LeasedConnection {
+                        connection,
+                        lease,
+                        tracker,
+                    }))
+                }
+                Err(error) if this.mode == Mode::Auto && error.code == "ERR_ATTEMPT_LIMIT" => {
+                    // Reuse of an already established TCP connection is still allowed.
+                    if let Some(t) = &tracker {
+                        t.fallback(Fallback::ConnectLimit);
+                    }
+                    Ok(None)
                 }
                 Err(_) if this.mode == Mode::Auto => {
+                    if let Some(t) = &tracker {
+                        t.fallback(Fallback::ConnectFailed);
+                    }
                     this.mark_broken(&url);
                     Ok(None)
                 }
                 Err(error) => Err(error),
             }
-        });
-        task.await.unwrap_or_else(|_| {
+        };
+        if self.mode == Mode::Only {
+            return handshake.await;
+        }
+        tokio::spawn(handshake).await.unwrap_or_else(|_| {
             Err(Error::new(
                 "ERR_CONNECT",
                 "connect",
@@ -438,9 +512,17 @@ impl Http3 {
         if let Some(ips) = self.resolve.get(&bare.to_ascii_lowercase()) {
             return Ok(ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect());
         }
-        let found = tokio::net::lookup_host((bare, port))
+        let found = self
+            .resolver
+            .addresses(bare)
             .await
             .map_err(|_| Error::new("ERR_DNS", "connect", "DNS resolution failed"))?
+            .iter()
+            .copied()
+            .map(|mut address| {
+                address.set_port(port);
+                address
+            })
             .collect::<Vec<_>>();
         if found.is_empty() {
             return Err(Error::new("ERR_DNS", "connect", "DNS resolution failed"));
@@ -448,46 +530,80 @@ impl Http3 {
         Ok(found)
     }
 
-    async fn connect(&self, server_name: &str, host: &str, port: u16) -> Result<Arc<H3Connection>> {
+    async fn connect(
+        &self,
+        server_name: &str,
+        host: &str,
+        port: u16,
+        abandoned: &CancellationToken,
+        tracker: Option<&Tracker>,
+    ) -> Result<Option<Arc<H3Connection>>> {
+        if let Some(t) = tracker {
+            t.check_connect()?;
+        }
         let budget = match self.mode {
             Mode::Auto => self.connect_timeout.min(AUTO_HANDSHAKE),
             Mode::Only => self.connect_timeout,
         };
         let deadline = Instant::now() + budget;
-        let addresses = self.addresses(host, port).await?;
-        let mut last = Error::new("ERR_CONNECT", "connect", "QUIC connection failed");
-        let addresses = &addresses[..addresses.len().min(4)];
+        let timeout = || Error::new("ERR_TIMEOUT", "connect", "QUIC connection timed out");
+        let addresses = tokio::time::timeout_at(deadline.into(), self.addresses(host, port))
+            .await
+            .map_err(|_| timeout())??;
+        let addresses = &addresses[..addresses.len().min(32)];
+        if attempt_budget(deadline, Instant::now(), addresses.len()).is_none() {
+            return Err(timeout());
+        }
+        // A draining endpoint still owns its socket. Local pressure is not an origin failure.
+        let permit =
+            match tokio::time::timeout_at(deadline.into(), self.sockets.clone().acquire_owned())
+                .await
+            {
+                Ok(Ok(permit)) => permit,
+                _ if self.mode == Mode::Auto => return Ok(None),
+                _ => return Err(timeout()),
+            };
+        if abandoned.is_cancelled() {
+            return Ok(None);
+        }
+        // A single UDP endpoint can dial several remote addresses. Waiting
+        // for a previous attempt's socket to drain can exhaust the deadline.
+        let endpoint = self.endpoint(addresses, permit)?;
+        let mut last = timeout();
         for (index, address) in addresses.iter().enumerate() {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
+            if abandoned.is_cancelled() {
+                return Ok(None);
             }
-            // UDP gives no connection refusal to move on from: the remaining time is shared
-            // between the remaining addresses.
-            let attempt = left / (addresses.len() - index) as u32;
-            match tokio::time::timeout(attempt, self.connect_to(server_name, *address)).await {
-                Ok(Ok(connection)) => return Ok(connection),
-                Ok(Err(error)) => last = error,
-                Err(_) => {
-                    last = Error::new("ERR_TIMEOUT", "connect", "QUIC connection timed out");
+            let attempt = attempt_budget(deadline, Instant::now(), addresses.len() - index)
+                .ok_or_else(timeout)?;
+            let started = if let Some(t) = tracker {
+                t.quic_attempt()?;
+                Some(Instant::now())
+            } else {
+                None
+            };
+            match tokio::time::timeout(
+                attempt,
+                self.connect_to(server_name, *address, endpoint.clone()),
+            )
+            .await
+            {
+                Ok(Ok(connection)) => {
+                    if let (Some(t), Some(started)) = (tracker, started) {
+                        t.quic_connected(started.elapsed());
+                    }
+                    return Ok(Some(connection));
                 }
+                Ok(Err(error)) => last = error,
+                Err(_) => last = timeout(),
             }
         }
         Err(last)
     }
 
-    async fn connect_to(
-        &self,
-        server_name: &str,
-        address: SocketAddr,
-    ) -> Result<Arc<H3Connection>> {
+    fn endpoint(&self, addresses: &[SocketAddr], permit: OwnedSemaphorePermit) -> Result<Endpoint> {
         let failed = |message: &str| Error::new("ERR_CONNECT", "connect", message);
-        let bind: SocketAddr = if address.is_ipv4() {
-            ([0, 0, 0, 0], 0).into()
-        } else {
-            (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
-        };
-        let socket = std::net::UdpSocket::bind(bind).map_err(|_| failed("UDP socket failed"))?;
+        let socket = socket::bind(addresses).map_err(|_| failed("UDP socket failed"))?;
         let mut endpoint_config =
             EndpointConfig::new(Arc::new(quic::crypto::btls::HmacKey::sha256()));
         endpoint_config
@@ -499,8 +615,25 @@ impl Http3 {
             Box::new(quic_proto::RandomConnectionIdGenerator::new(cid_length))
         }));
         let runtime = quic::default_runtime().ok_or_else(|| failed("No async runtime"))?;
-        let endpoint = Endpoint::new(endpoint_config, None, socket, runtime)
-            .map_err(|_| failed("QUIC endpoint failed"))?;
+        let socket = runtime
+            .wrap_udp_socket(socket)
+            .map_err(|_| failed("UDP socket failed"))?;
+        Endpoint::new_with_abstract_socket(
+            endpoint_config,
+            None,
+            socket::counted(socket, permit),
+            runtime,
+        )
+        .map_err(|_| failed("QUIC endpoint failed"))
+    }
+
+    async fn connect_to(
+        &self,
+        server_name: &str,
+        address: SocketAddr,
+        endpoint: Endpoint,
+    ) -> Result<Arc<H3Connection>> {
+        let failed = |message: &str| Error::new("ERR_CONNECT", "connect", message);
         let mut client = ClientConfig::new(Arc::new(self.tls.clone()));
         client.transport_config(self.profile.transport.clone());
         let dcid_length = self.profile.initial_dcid_length;
@@ -522,7 +655,11 @@ impl Http3 {
     /// after profile ordering; connection-specific fields are dropped (RFC 9114 section 4.2).
     pub(crate) async fn send(
         &self,
-        connection: &Arc<H3Connection>,
+        LeasedConnection {
+            connection,
+            lease,
+            tracker,
+        }: LeasedConnection,
         request: http::Request<wreq::Body>,
         order: impl FnOnce(&mut HeaderMap),
     ) -> std::result::Result<wreq::Response, SendError> {
@@ -557,62 +694,43 @@ impl Http3 {
         }
         order(&mut headers);
         let ordered = ordered(headers);
-        match connection
-            .send(streams, &parts.method, &parts.uri, ordered, body)
+        connection
+            .send(
+                streams,
+                conn::RequestHead {
+                    method: &parts.method,
+                    uri: &parts.uri,
+                    headers: ordered,
+                },
+                body,
+                lease,
+                tracker.as_deref(),
+            )
             .await
-        {
-            Ok(response) => Ok(wreq::Response::from(response.map(wreq::Body::wrap))),
-            Err(failure) if failure.retryable => Err(SendError::Unprocessed(failure.error)),
-            Err(failure) => Err(SendError::Failed(failure.error)),
-        }
+            .map(|response| wreq::Response::from(response.map(wreq::Body::wrap)))
     }
 
     pub(crate) fn close(&self) {
         self.closed.cancel();
-        for slot in lock(&self.pool).drain().map(|(_, slot)| slot) {
-            if let Ok(mut slot) = slot.try_lock()
-                && let Some(connection) = slot.take()
-            {
-                connection.close();
-            }
-        }
+        self.pool.close();
     }
 
-    /// Closes and removes every pooled HTTP/3 connection that has no active request streams.
     pub(crate) fn evict_idle(&self) {
-        let mut pool = lock(&self.pool);
-        let keys: Vec<String> = pool
-            .iter()
-            .filter_map(|(key, slot)| {
-                if Arc::strong_count(slot) > 1 {
-                    return None;
-                }
-                let guard = slot.try_lock().ok()?;
-                let idle = guard.as_ref().is_none_or(|c| c.is_idle() || !c.is_usable());
-                idle.then(|| key.clone())
-            })
-            .collect();
-        for key in keys {
-            if let Some(slot) = pool.remove(&key)
-                && let Ok(mut guard) = slot.try_lock()
-                && let Some(connection) = guard.take()
-            {
-                connection.close();
-            }
-        }
+        self.pool.evict_idle();
     }
 
-    /// Open connections, for client statistics.
     pub(crate) fn open_connections(&self) -> usize {
-        lock(&self.pool)
-            .values()
-            .filter(|slot| {
-                slot.try_lock()
-                    .ok()
-                    .is_some_and(|s| s.as_ref().is_some_and(|c| c.is_usable()))
-            })
-            .count()
+        self.pool.open_connections()
     }
+}
+
+// Do not poll a new connection future at (or just beyond) its deadline:
+// tokio's timeout can otherwise poll the future once before checking time.
+fn attempt_budget(deadline: Instant, now: Instant, remaining: usize) -> Option<Duration> {
+    let slice = deadline
+        .checked_duration_since(now)?
+        .checked_div(u32::try_from(remaining).ok()?)?;
+    (!slice.is_zero()).then_some(slice)
 }
 
 /// Headers in map order with lowercase names (`HeaderMap` names are already lowercase).
@@ -683,6 +801,47 @@ fn parse_alt_svc(value: &str) -> Option<Option<Alternative>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn address_budget_never_launches_an_expired_or_empty_attempt() {
+        let now = Instant::now();
+        assert_eq!(attempt_budget(now, now, 1), None);
+        assert_eq!(attempt_budget(now, now + Duration::from_nanos(1), 1), None);
+        assert_eq!(attempt_budget(now + Duration::from_nanos(1), now, 2), None);
+        assert_eq!(attempt_budget(now + Duration::from_secs(1), now, 0), None);
+        assert_eq!(
+            attempt_budget(now + Duration::from_millis(320), now, 32),
+            Some(Duration::from_millis(10))
+        );
+    }
+
+    #[test]
+    fn replay_requires_both_delivery_evidence_and_a_reconstructable_body() {
+        use http::Method;
+        let error = || Error::new("ERR_HTTP_PROTOCOL", "headers", "closed");
+        for method in [
+            Method::GET,
+            Method::HEAD,
+            Method::DELETE,
+            Method::PUT,
+            Method::OPTIONS,
+            Method::POST,
+            Method::PATCH,
+            Method::from_bytes(b"CUSTOM").unwrap(),
+        ] {
+            assert!(SendError::Rejected(error()).can_fallback(&method, true));
+            assert!(!SendError::Rejected(error()).can_fallback(&method, false));
+            assert_eq!(
+                SendError::Ambiguous(error()).can_fallback(&method, true),
+                matches!(
+                    method,
+                    Method::GET | Method::HEAD | Method::DELETE | Method::PUT | Method::OPTIONS
+                )
+            );
+            assert!(!SendError::Ambiguous(error()).can_fallback(&method, false));
+            assert!(!SendError::Failed(error()).can_fallback(&method, true));
+        }
+    }
 
     #[test]
     fn alt_svc_offers_h3() {

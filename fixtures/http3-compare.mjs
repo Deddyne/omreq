@@ -67,12 +67,8 @@ export function normalizedFields(block) {
   );
 }
 
-/**
- * Summarizes connection `connection` of a fixture capture, comparing only the requests whose
- * `:path` is listed in `paths`, in that order.
- */
-export function summarizeHttp3({ events, datagrams }, connection, paths) {
-  const requests = streams(events, connection, 'request').map(({ stream, data }) => {
+export function http3Requests(events, connection) {
+  return streams(events, connection, 'request').map(({ stream, data }) => {
     const { frames } = parseFrames(data);
     const index = frames.findIndex((f) => f.type === FRAME_HEADERS);
     if (index < 0) throw Error(`Request stream ${stream} has no HEADERS frame`);
@@ -88,6 +84,11 @@ export function summarizeHttp3({ events, datagrams }, connection, paths) {
       body: frames.slice(index + 1).reduce((n, f) => n + (f.type === 0 ? f.payload.length : 0), 0),
     };
   });
+}
+
+/** Summarize only the listed paths, in order, on one connection. */
+export function summarizeHttp3({ events, datagrams }, connection, paths) {
+  const requests = http3Requests(events, connection);
   const compared = paths.map((path) => {
     const request = requests.find((r) => r.path === path);
     if (!request) throw Error(`No request for ${path} on connection ${connection}`);

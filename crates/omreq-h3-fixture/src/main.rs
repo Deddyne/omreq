@@ -131,11 +131,12 @@ async fn main() {
     let settings = unhex(&arg(&args, "--settings").unwrap_or_default());
     // Holds every response back, so a client can abandon requests that are in flight.
     let dynamic = args.iter().any(|a| a == "--qpack-dynamic");
+    let large_body = args.iter().any(|a| a == "--large-body");
     let delay = std::time::Duration::from_millis(
         arg(&args, "--delay-ms").map_or(0, |d| d.parse().expect("delay")),
     );
     // Refuses every request: `stream` resets it with H3_REQUEST_REJECTED, `connection` closes
-    // the connection with H3_INTERNAL_ERROR.
+    // the connection with H3_INTERNAL_ERROR, `partial` sends the start of HEADERS first.
     let reject = arg(&args, "--reject").filter(|r| !r.is_empty());
 
     let mut tls = SslContextBuilder::new(SslMethod::tls()).expect("ssl");
@@ -212,6 +213,12 @@ async fn main() {
                             let _ = send.reset(quic::VarInt::from_u32(0x10b));
                             return;
                         }
+                        Some("partial") => {
+                            let _ = send.write_all(&response(b"", false)[..3]).await;
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            rejecting.close(quic::VarInt::from_u32(0x102), b"interrupted");
+                            return;
+                        }
                         Some(_) => {
                             rejecting.close(quic::VarInt::from_u32(0x102), b"rejected");
                             return;
@@ -219,7 +226,12 @@ async fn main() {
                         None => {}
                     }
                     tokio::time::sleep(delay).await;
-                    let body = b"<!doctype html><title>omreq h3 fixture</title>ok";
+                    // Above the client's inline threshold, so the consumer owns the stream.
+                    let body: &[u8] = if large_body {
+                        &[b'x'; 128 * 1024]
+                    } else {
+                        b"<!doctype html><title>omreq h3 fixture</title>ok"
+                    };
                     let _ = send.write_all(&response(body, dynamic)).await;
                     let _ = send.finish();
                     // Wait for the peer to read everything before the stream is dropped.

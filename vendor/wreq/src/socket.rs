@@ -13,6 +13,21 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+/// Optional HTTP request extension (as `Arc<dyn DialObserver>`). Observes
+/// individual TCP address attempts, including Happy Eyeballs candidates.
+/// It travels with a connect, never with the pooled socket or its pool key.
+pub trait DialObserver: Send + Sync + 'static {
+    /// Check the budget before DNS or reserving capacity can evict an idle
+    /// connection. This is a preflight only and never consumes an attempt.
+    fn check_connect(&self) -> Result<(), Box<dyn StdError + Send + Sync>> {
+        Ok(())
+    }
+    /// Called after capacity is granted and before the socket is created.
+    fn connecting(&self) -> Result<(), Box<dyn StdError + Send + Sync>>;
+    /// A candidate completed its TCP handshake. TLS may still be pending.
+    fn connected(&self, elapsed: std::time::Duration);
+}
+
 /// A reservation acquired before creating the TCP socket of one logical
 /// connect. Happy Eyeballs candidates of that connect share it (see
 /// `ReservationGroup`): `peer` is the first candidate's address. The future

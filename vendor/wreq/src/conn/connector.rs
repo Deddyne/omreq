@@ -483,6 +483,7 @@ impl TransportConnector {
 
     async fn connect_auto(mut self, req: ConnectionDescriptor) -> Result<Conn, BoxError> {
         self.http.set_connection_origin(req.uri().clone());
+        self.http.set_dial_observer(req.dial_observer.clone());
         debug!("starting new connection: {:?}", req.uri());
 
         // Determine if a proxy should be used for this request.

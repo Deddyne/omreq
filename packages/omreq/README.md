@@ -1,9 +1,10 @@
 # omreq
 
-The fastest HTTP client for Node.js and Bun with a real Chrome fingerprint: TLS
-(JA3/JA4), HTTP/2 (Akamai), HTTP/3 (QUIC) and header order identical to Chrome, byte for
-byte. Rust + BoringSSL in-process: up to 43% faster than wreq-js and up to 3× faster than
-`fetch`.
+An HTTP client for Node.js and Bun with Chrome transport profiles. In-process
+Rust and BoringSSL, with TLS, HTTP/1, HTTP/2 and HTTP/3 checks against controlled
+captures of specific Chrome builds. See the
+[benchmark guide](https://github.com/Deddyne/omreq/blob/main/scripts/compare/README.md)
+to reproduce performance measurements on your platform.
 
 ![status](https://img.shields.io/badge/status-release-2ea44f)
 ![chrome](https://img.shields.io/badge/Chrome-158-4285F4?logo=googlechrome&logoColor=white)
@@ -42,7 +43,7 @@ JavaScript or solve CAPTCHAs.
 | Newest Chrome profile | ![158](https://img.shields.io/badge/158-2ea44f) | ![149](https://img.shields.io/badge/149-cf222e) | ![152](https://img.shields.io/badge/152-cf222e) |
 | HTTP/3 with Chrome's QUIC fingerprint, on by default like Chrome | ![yes](https://img.shields.io/badge/yes-2ea44f) | ![no HTTP/3](https://img.shields.io/badge/no%20HTTP%2F3-cf222e) | ![opt-in only](https://img.shields.io/badge/opt--in%20only-cf222e) |
 | Tested against a real Chrome capture | ![byte for byte](https://img.shields.io/badge/byte%20for%20byte-2ea44f) | ![hashes only](https://img.shields.io/badge/hashes%20only-cf222e) | ![hashes only](https://img.shields.io/badge/hashes%20only-cf222e) |
-| TLS HTTP/2 throughput, req/s | ![86.1k](https://img.shields.io/badge/86.1k-2ea44f) | ![60.4k](https://img.shields.io/badge/60.4k-cf222e) | ![not measured](https://img.shields.io/badge/not%20measured-lightgrey) |
+| Historical TLS HTTP/2 GET, 2 B, Node 26 on Apple M4, c=20, req/s | ![86.1k](https://img.shields.io/badge/86.1k-2ea44f) | ![60.4k](https://img.shields.io/badge/60.4k-cf222e) | ![not measured](https://img.shields.io/badge/not%20measured-lightgrey) |
 | Native engine ships in the npm package | ![yes](https://img.shields.io/badge/yes-2ea44f) | ![yes](https://img.shields.io/badge/yes-2ea44f) | ![downloaded at first run](https://img.shields.io/badge/downloaded%20at%20first%20run-cf222e) |
 | Release status | ![release](https://img.shields.io/badge/release-2ea44f) | ![stable](https://img.shields.io/badge/stable-2ea44f) | ![alpha](https://img.shields.io/badge/alpha-cf222e) |
 

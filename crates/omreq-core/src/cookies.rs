@@ -10,6 +10,7 @@
 //! its host and that host's parent domains instead of scanning the whole jar.
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::mem::size_of;
@@ -40,6 +41,9 @@ pub(crate) enum SameSite {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct CookieRecord {
+    /// Absent in legacy snapshots and for all UTF-8 name/value pairs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    encoding: Option<CookieEncoding>,
     /// Empty for a nameless cookie (RFC 6265bis), which is sent as its value only.
     pub name: String,
     pub value: String,
@@ -52,6 +56,26 @@ pub(crate) struct CookieRecord {
     /// Unix seconds; None means a session cookie. Always within +/-(2^53 - 1).
     pub expires_at: Option<i64>,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum CookieEncoding {
+    Latin1,
+}
+impl CookieRecord {
+    fn latin1(&self) -> bool {
+        self.encoding == Some(CookieEncoding::Latin1)
+    }
+    fn wire_name(&self) -> Cow<'_, [u8]> {
+        wire_view(&self.name, self.latin1())
+    }
+    fn stored_bytes(&self) -> usize {
+        size_of::<Stored>()
+            + self.name.len()
+            + self.value.len()
+            + self.domain.len()
+            + self.path.len()
+    }
+}
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CookieStats {
@@ -63,9 +87,6 @@ pub(crate) struct CookieStats {
 }
 struct Stored {
     cookie: CookieRecord,
-    /// Name/value arrived as non-UTF-8 header bytes and are stored Latin-1
-    /// decoded (one char per octet), so `header_bytes` re-emits the exact octets.
-    latin1: bool,
     created: u64,
     used: u64,
     bytes: usize,
@@ -106,7 +127,7 @@ pub(crate) struct CookieJar {
     /// Keyed by registrable domain (or IP), for per-domain limits and eviction.
     groups: HashMap<String, Group>,
     /// Count of Secure records per name, so insecure overwrite checks are rare.
-    secure_names: HashMap<String, usize>,
+    secure_names: HashMap<Vec<u8>, usize>,
     count: usize,
     bytes: usize,
     /// Lower bound on the earliest stored expiry; full expiry sweeps are skipped before it.
@@ -213,8 +234,8 @@ impl CookieJar {
         entries.into_iter().map(|(_, cookie)| cookie).collect()
     }
     /// Atomically validate and import cookie records (for example from a prior
-    /// `export_all()` snapshot). Already-expired records are skipped (and remove
-    /// any matching stored record), matching `Set-Cookie` expiry semantics.
+    /// `export_all()` snapshot). An expired snapshot entry is not a deletion
+    /// instruction. Only an actual Set-Cookie can expire an existing identity.
     pub fn import_cookies(&mut self, records: Vec<CookieRecord>, now: i64) -> Result<()> {
         if records.len() > self.limits.total {
             return Err(invalid_cookie());
@@ -226,7 +247,9 @@ impl CookieJar {
         }
         self.expire(now);
         for cookie in validated {
-            self.insert_validated(cookie, now);
+            if cookie.expires_at.is_none_or(|expiry| expiry > now) {
+                self.insert_validated(cookie, now);
+            }
         }
         Ok(())
     }
@@ -242,11 +265,23 @@ impl CookieJar {
         {
             return Err(invalid_cookie());
         }
-        if record.name.is_empty() && record.value.is_empty()
-            || record.name.len() + record.value.len() > self.limits.record_bytes
-            || record.name.is_empty()
-                && (starts_with_ignore_case(&record.value, "__Secure-")
-                    || starts_with_ignore_case(&record.value, "__Host-"))
+        let latin1 = record.latin1();
+        if (latin1
+            && record
+                .name
+                .chars()
+                .chain(record.value.chars())
+                .any(|c| u32::from(c) > 255))
+            || record.name.contains(['=', ';'])
+            || record.value.contains(';')
+            || trim_wsp(&record.name) != record.name
+            || trim_wsp(&record.value) != record.value
+            || !valid_pair(
+                &record.name,
+                &record.value,
+                latin1,
+                self.limits.record_bytes,
+            )
         {
             return Err(invalid_cookie());
         }
@@ -293,11 +328,13 @@ impl CookieJar {
         if !record.path.starts_with('/') || record.path.len() > MAX_ATTRIBUTE_BYTES {
             return Err(invalid_cookie());
         }
-        let secure_prefix = starts_with_ignore_case(&record.name, "__Secure-");
-        let host_prefix = starts_with_ignore_case(&record.name, "__Host-");
         if record.same_site == Some(SameSite::None) && !record.secure
-            || secure_prefix && !record.secure
-            || host_prefix && (!record.secure || !record.host_only || record.path != "/")
+            || !valid_prefix(
+                &record.name,
+                record.secure,
+                record.http_only,
+                record.host_only && record.path == "/",
+            )
         {
             return Err(invalid_cookie());
         }
@@ -308,44 +345,42 @@ impl CookieJar {
             Some(expiry) => Some(expiry.min(cap)),
             None => None,
         };
-        let bytes = size_of::<Stored>()
-            + record.name.len()
-            + record.value.len()
-            + domain.len()
-            + record.path.len();
-        if bytes > self.limits.total_bytes {
+        let cookie = CookieRecord {
+            domain,
+            expires_at,
+            ..record
+        };
+        if cookie.stored_bytes() > self.limits.total_bytes {
             return Err(invalid_cookie());
         }
-        Ok(CookieRecord {
-            name: record.name,
-            value: record.value,
-            domain,
-            path: record.path,
-            host_only: record.host_only,
-            secure: record.secure,
-            http_only: record.http_only,
-            same_site: record.same_site,
-            expires_at,
-        })
+        Ok(cookie)
     }
     fn insert_validated(&mut self, cookie: CookieRecord, now: i64) {
-        let bytes = size_of::<Stored>()
-            + cookie.name.len()
-            + cookie.value.len()
-            + cookie.domain.len()
-            + cookie.path.len();
+        let bytes = cookie.stored_bytes();
         let tick = self.next_tick();
         let existing = self.domains.get(&cookie.domain).and_then(|bucket| {
             bucket.entries.iter().position(|entry| {
-                entry.cookie.name == cookie.name
-                    && entry.cookie.path == cookie.path
+                entry.cookie.path == cookie.path
                     && entry.cookie.host_only == cookie.host_only
-                    && (cookie.name.is_ascii() || !entry.latin1)
+                    && wire_equal(
+                        &entry.cookie.name,
+                        entry.cookie.latin1(),
+                        &cookie.name,
+                        cookie.latin1(),
+                    )
             })
         });
+        // As in Chrome, only a byte-identical value keeps its creation order.
         let created = existing
             .map(|index| &self.domains[&cookie.domain].entries[index])
-            .filter(|entry| entry.cookie.value == cookie.value)
+            .filter(|entry| {
+                wire_equal(
+                    &entry.cookie.value,
+                    entry.cookie.latin1(),
+                    &cookie.value,
+                    cookie.latin1(),
+                )
+            })
             .map(|entry| entry.created);
         if let Some(index) = existing {
             let domain = cookie.domain.clone();
@@ -368,7 +403,6 @@ impl CookieJar {
         self.push(
             Stored {
                 cookie,
-                latin1: false,
                 created: created.unwrap_or(tick),
                 used: tick,
                 bytes,
@@ -403,14 +437,14 @@ impl CookieJar {
         let mut total = 0;
         for (offset, index) in self.matching(url, &host) {
             let entry = self.entry_mut(&host[offset..], index);
-            if utf8_only && entry.latin1 {
+            if utf8_only && entry.cookie.latin1() {
                 continue;
             }
             let name = &entry.cookie.name;
             let length = 2
-                + wire_len(name, entry.latin1)
+                + wire_len(name, entry.cookie.latin1())
                 + usize::from(!name.is_empty())
-                + wire_len(&entry.cookie.value, entry.latin1);
+                + wire_len(&entry.cookie.value, entry.cookie.latin1());
             total += length;
             items.push((offset, index, length, entry.used));
         }
@@ -436,10 +470,10 @@ impl CookieJar {
                 header.extend_from_slice(b"; ");
             }
             if !entry.cookie.name.is_empty() {
-                push_wire(&mut header, &entry.cookie.name, entry.latin1);
+                push_wire(&mut header, &entry.cookie.name, entry.cookie.latin1());
                 header.push(b'=');
             }
-            push_wire(&mut header, &entry.cookie.value, entry.latin1);
+            push_wire(&mut header, &entry.cookie.value, entry.cookie.latin1());
             entry.used = tick;
         }
         Ok((!header.is_empty()).then_some(header))
@@ -525,23 +559,23 @@ impl CookieJar {
         }
         let secure = parsed.secure;
         let same_site = parsed.same_site;
-        // Follow 6265bis-22 UA prefix checks, including case-insensitive variants.
-        let secure_prefix = starts_with_ignore_case(name, "__Secure-");
-        let host_prefix = starts_with_ignore_case(name, "__Host-");
+        let explicit_root =
+            host_only && parsed.domain.is_none_or(str::is_empty) && parsed.path == Some("/");
         if secure && url.scheme() != "https"
             || same_site == Some(SameSite::None) && !secure
-            || secure_prefix && !secure
-            || host_prefix && (!secure || !host_only || parsed.path != Some("/"))
+            || !valid_prefix(name, secure, parsed.http_only, explicit_root)
         {
             return Err(invalid_cookie());
         }
         // An insecure response must not overwrite/delete an overlapping Secure cookie.
         if !secure
             && url.scheme() != "https"
-            && self.secure_names.contains_key(name)
+            && self
+                .secure_names
+                .contains_key(wire_view(name, latin1).as_ref())
             && self.records().any(|entry| {
                 entry.cookie.secure
-                    && entry.cookie.name == name
+                    && wire_equal(&entry.cookie.name, entry.cookie.latin1(), name, latin1)
                     && (domain_matches(&domain, &entry.cookie.domain)
                         || domain_matches(&entry.cookie.domain, &domain))
                     && path_matches(&path, &entry.cookie.path)
@@ -557,6 +591,7 @@ impl CookieJar {
             .map(|expiry| expiry.min(cap).clamp(-MAX_SAFE_INTEGER, MAX_SAFE_INTEGER));
         let latin1 = latin1 && !(name.is_ascii() && parsed.value.is_ascii());
         let cookie = CookieRecord {
+            encoding: latin1.then_some(CookieEncoding::Latin1),
             name: name.to_owned(),
             value: parsed.value.to_owned(),
             domain,
@@ -567,64 +602,10 @@ impl CookieJar {
             same_site,
             expires_at,
         };
-        let bytes = size_of::<Stored>()
-            + cookie.name.len()
-            + cookie.value.len()
-            + cookie.domain.len()
-            + cookie.path.len();
-        if bytes > self.limits.total_bytes {
+        if cookie.stored_bytes() > self.limits.total_bytes {
             return Err(invalid_cookie());
         }
-        // Normalize the sequence, if needed, before saving replacement age.
-        let tick = self.next_tick();
-        let existing = self.domains.get(&cookie.domain).and_then(|bucket| {
-            bucket.entries.iter().position(|entry| {
-                entry.cookie.name == cookie.name
-                    && entry.cookie.path == cookie.path
-                    && entry.cookie.host_only == cookie.host_only
-                    && (cookie.name.is_ascii() || entry.latin1 == latin1)
-            })
-        });
-        // Like Chromium's CookieMonster, a replacement keeps the creation time
-        // only when its value is unchanged; a new value sorts as a new cookie
-        // among equal-length paths. `store` swept expired records already, so
-        // an expired entry never lends its creation time to a reinsertion.
-        let created = existing
-            .map(|index| &self.domains[&cookie.domain].entries[index])
-            .filter(|entry| entry.cookie.value == cookie.value)
-            .map(|entry| entry.created);
-        if let Some(index) = existing {
-            let domain = cookie.domain.clone();
-            self.remove(&domain, index, false);
-        }
-        if cookie.expires_at.is_some_and(|expiry| expiry <= now) {
-            return Ok(());
-        }
-        // Remove the replaced record before testing limits: an update at capacity
-        // must not evict an unrelated cookie or count as a resource eviction.
-        // Expired records were already swept by `store`, so eviction is by
-        // non-Secure first, then least recently used.
-        let group = group_of(&cookie.domain).to_owned();
-        while self
-            .groups
-            .get(&group)
-            .is_some_and(|entry| entry.count >= self.limits.per_domain)
-        {
-            self.evict(Some(&group));
-        }
-        while self.count >= self.limits.total || self.bytes + bytes > self.limits.total_bytes {
-            self.evict(None);
-        }
-        self.push(
-            Stored {
-                cookie,
-                latin1,
-                created: created.unwrap_or(tick),
-                used: tick,
-                bytes,
-            },
-            group,
-        );
+        self.insert_validated(cookie, now);
         Ok(())
     }
     fn push(&mut self, stored: Stored, group: String) {
@@ -634,7 +615,7 @@ impl CookieJar {
         if stored.cookie.secure {
             *self
                 .secure_names
-                .entry(stored.cookie.name.clone())
+                .entry(stored.cookie.wire_name().into_owned())
                 .or_default() += 1;
         }
         self.count += 1;
@@ -680,7 +661,7 @@ impl CookieJar {
                         *bytes -= entry.bytes;
                         group.count -= 1;
                         if entry.cookie.secure {
-                            release_name(secure_names, &entry.cookie.name);
+                            release_name(secure_names, &entry.cookie.wire_name());
                         }
                         false
                     }
@@ -721,7 +702,7 @@ impl CookieJar {
         self.count -= 1;
         self.bytes -= stored.bytes;
         if stored.cookie.secure {
-            release_name(&mut self.secure_names, &stored.cookie.name);
+            release_name(&mut self.secure_names, &stored.cookie.wire_name());
         }
         if evicted {
             increment(&mut self.evicted);
@@ -801,12 +782,7 @@ fn parse_set_cookie(line: &str, latin1: bool, max_bytes: usize) -> Option<Parsed
     let (pair, attributes) = line.split_once(';').unwrap_or((line, ""));
     let (name, value) = pair.split_once('=').unwrap_or(("", pair));
     let (name, value) = (trim_wsp(name), trim_wsp(value));
-    if name.is_empty() && value.is_empty()
-        || wire_len(name, latin1) + wire_len(value, latin1) > max_bytes
-        || name.is_empty()
-            && (starts_with_ignore_case(value, "__Secure-")
-                || starts_with_ignore_case(value, "__Host-"))
-    {
+    if !valid_pair(name, value, latin1, max_bytes) {
         return None;
     }
     let mut parsed = ParsedCookie {
@@ -872,6 +848,42 @@ fn starts_with_ignore_case(value: &str, prefix: &str) -> bool {
         .get(..prefix.len())
         .is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
 }
+fn valid_pair(name: &str, value: &str, latin1: bool, max_bytes: usize) -> bool {
+    if name.is_empty()
+        && (value.is_empty()
+            || ["__Secure-", "__Host-", "__Http-"]
+                .iter()
+                .any(|prefix| starts_with_ignore_case(value, prefix)))
+    {
+        return false;
+    }
+    wire_len(name, latin1) + wire_len(value, latin1) <= max_bytes
+}
+
+fn valid_prefix(name: &str, secure: bool, http_only: bool, host_root: bool) -> bool {
+    let host = starts_with_ignore_case(name, "__Host-");
+    let http =
+        starts_with_ignore_case(name, "__Http-") || starts_with_ignore_case(name, "__Host-Http-");
+    (!host || host_root)
+        && (!http || http_only)
+        && (secure || !(host || http || starts_with_ignore_case(name, "__Secure-")))
+}
+
+// The same name may be decoded differently when only the value had invalid UTF-8.
+fn wire_view(value: &str, latin1: bool) -> Cow<'_, [u8]> {
+    if !latin1 || value.is_ascii() {
+        return Cow::Borrowed(value.as_bytes());
+    }
+    Cow::Owned(value.chars().map(|c| c as u8).collect())
+}
+fn wire_equal(a: &str, latin_a: bool, b: &str, latin_b: bool) -> bool {
+    if latin_a == latin_b || a.is_ascii() || b.is_ascii() {
+        a == b
+    } else {
+        wire_view(a, latin_a) == wire_view(b, latin_b)
+    }
+}
+
 /// Octets on the wire: Latin-1 records encode each char as one octet.
 fn wire_len(value: &str, latin1: bool) -> usize {
     if latin1 {
@@ -888,7 +900,7 @@ fn push_wire(out: &mut Vec<u8>, value: &str, latin1: bool) {
         out.extend_from_slice(value.as_bytes());
     }
 }
-fn release_name(names: &mut HashMap<String, usize>, name: &str) {
+fn release_name(names: &mut HashMap<Vec<u8>, usize>, name: &[u8]) {
     if let Some(count) = names.get_mut(name) {
         *count -= 1;
         if *count == 0 {
@@ -1644,6 +1656,41 @@ mod tests {
         jar.receive_cookie_bytes(&latin1, &at, NOW);
         assert_eq!(jar.stats(NOW).discarded_cookies, 4);
         assert_invariants(&jar);
+    }
+    #[test]
+    fn snapshots_preserve_non_utf8_identity_and_exact_octet_limits() {
+        let at = url("https://example.com/");
+        let mut jar = CookieJar::new();
+        // Same wire name with a value that changes the fallback encoding.
+        jar.receive_cookie_bytes(b"\xc3\xa9=old; Secure", &at, NOW);
+        jar.receive_cookie_bytes(b"\xc3\xa9=\xff; Secure", &at, NOW);
+        // Looks like the same character in JS, different name on the wire.
+        jar.receive_cookie_bytes(b"\xe9=other", &at, NOW);
+        assert_eq!(jar.stats(NOW).cookie_count, 2);
+        let expected = b"\xc3\xa9=\xff; \xe9=other";
+        assert_eq!(jar.header_bytes(&at, NOW).unwrap().unwrap(), expected);
+        let snapshot = serde_json::to_vec(&jar.export_all(NOW)).unwrap();
+        let mut target = CookieJar::new();
+        target
+            .import_cookies(serde_json::from_slice(&snapshot).unwrap(), NOW)
+            .unwrap();
+        assert_eq!(target.header_bytes(&at, NOW).unwrap().unwrap(), expected);
+        // The overlapping Secure name is indexed by its raw bytes.
+        assert!(
+            target
+                .set_cookie("é=plain", &url("http://example.com/"), NOW)
+                .is_err()
+        );
+        let mut live = target.export_all(NOW);
+        live[0].expires_at = Some(NOW);
+        target.import_cookies(live, NOW).unwrap();
+        assert_eq!(target.header_bytes(&at, NOW).unwrap().unwrap(), expected);
+        let mut full = target.export_all(NOW).remove(1);
+        full.value = "ÿ".repeat(MAX_COOKIE_BYTES - 1);
+        target.import_cookies(vec![full.clone()], NOW).unwrap();
+        full.value.push('ÿ');
+        assert!(target.import_cookies(vec![full], NOW).is_err());
+        assert_invariants(&target);
     }
     #[test]
     fn oversized_cookie_header_omits_least_recently_used_cookies_instead_of_failing() {

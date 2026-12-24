@@ -158,6 +158,33 @@ async function echo(client, url) {
   return { response, body: await response.json() };
 }
 
+for (const scheme of ['http', 'socks5', 'socks5h']) {
+  test(`attempt limits: ${scheme} proxy dials respect the request budget`, async () => {
+    const target = await fixture({ tls: true });
+    const proxy = scheme === 'http' ? await httpProxy() : await socks5();
+    const c = createClient({
+      ca: target.ca,
+      diagnostics: true,
+      proxy: scheme === 'http' ? proxy.url : `${scheme}://127.0.0.1:${proxy.port}`,
+    });
+    try {
+      await assert.rejects(c.get(target.url, { maxConnectAttempts: 0 }), {
+        code: 'ERR_ATTEMPT_LIMIT',
+      });
+      assert.equal(proxy.seen.connects.length, 0);
+      const response = await c.get(target.url, { maxConnectAttempts: 1 });
+      assert.equal(response.diagnostics.tcpAttempts, 1);
+      assert.equal(response.diagnostics.httpAttempts, 1);
+      await response.bytes();
+      assert.equal(proxy.seen.connects.length, 1);
+    } finally {
+      await c.close();
+      await proxy.close();
+      await target.close();
+    }
+  });
+}
+
 test('HTTP forward proxy carries plain HTTP with Basic credentials from the URL', async () => {
   const target = await fixture();
   const proxy = await httpProxy({ auth: 'ada:s3cr@t' });

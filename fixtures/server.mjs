@@ -5,6 +5,7 @@ import http from 'node:http';
 import http2 from 'node:http2';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { openssl } from './openssl.mjs';
 export async function fixture({ tls = false, http2Only = false, route } = {}) {
   let dir;
   let ca;
@@ -15,7 +16,7 @@ export async function fixture({ tls = false, http2Only = false, route } = {}) {
       '[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=localhost\n[ext]\nsubjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:TRUE\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\nkeyUsage=critical,digitalSignature,keyCertSign\nextendedKeyUsage=serverAuth\n',
     );
     execFileSync(
-      'openssl',
+      openssl(),
       [
         'req',
         '-x509',

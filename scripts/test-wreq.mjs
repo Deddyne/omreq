@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { sha256 } from './artifact-identity.mjs';
+import { cargoBuild } from './cargo.mjs';
 
 execFileSync(process.execPath, ['scripts/verify-transport.mjs'], { stdio: 'inherit' });
 const source = 'vendor/wreq',
@@ -39,7 +40,7 @@ const args = [
   'target/upstream-wreq',
   ...configuration,
 ];
-execFileSync('cargo', args, { stdio: 'inherit' });
+execFileSync('cargo', args, { stdio: 'inherit', env: cargoBuild().env });
 assert.equal(
   sha256(readFileSync('patches/vendor-manifest.json')),
   sha256(expected),

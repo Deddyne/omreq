@@ -11,6 +11,8 @@ All examples are TypeScript (ESM). CommonJS works the same way through
 - [Timeouts and cancellation](#timeouts-and-cancellation)
 - [Redirects](#redirects)
 - [Cookies](#cookies)
+- [Attempt limits](#attempt-limits)
+- [Request diagnostics](#request-diagnostics)
 - [Errors](#errors)
 - [Proxies](#proxies)
 - [DNS overrides](#dns-overrides)
@@ -180,6 +182,14 @@ explicitly (on the request or the client) always decodes the response even when
 `accept-encoding` is set explicitly (for example to control wire header order with
 `headersMode: 'replace'`).
 
+Up to two supported content codings are undone in reverse order. An unknown
+coding or a chain of three or more leaves the original bytes and headers intact
+with `decoded: false`. Concatenated gzip members are read through the last
+member. Truncated or corrupt gzip fails with `ERR_DECODE`. A streaming reader
+may receive data before the integrity check at the end fails. Both readers
+enforce `maxResponseBytes` on encoded and decoded data. A full read also
+enforces its `maxBytes` budget. Exceeding a limit raises `ERR_RESOURCE_LIMIT`.
+
 ## Request bodies
 
 ```ts
@@ -295,6 +305,9 @@ for (const hop of res.redirects)
 - A cross-origin hop removes `authorization`, an explicit `cookie`, `referer` and any
   names in `sensitiveHeaders` for the rest of the chain.
 - 301/302 after POST and 303 switch to GET and drop the body, as browsers do.
+- Raw non-UTF-8 bytes in a redirect path or query retain their original octets.
+  For example, a single byte `E9` becomes `%E9`. Valid UTF-8 `é` becomes
+  `%C3%A9`. Existing percent escapes stay intact.
 
 ## Cookies
 
@@ -323,6 +336,87 @@ records) before inserting them. Automatic jar cookies are placed in Chrome's wir
 canonical slot on HTTP/1). An explicit `cookie` request header overrides jar values for
 that request.
 
+JSON snapshots preserve the original name and value bytes. A cookie received
+with non-UTF-8 bytes carries `encoding: 'latin1'`. Keep that optional field
+when saving the snapshot. Older records without the field use UTF-8. An expired
+import leaves a newer cookie intact. A live `Set-Cookie` with `Max-Age=0` still
+deletes its matching cookie. Names cannot contain `=` or `;`. Values may contain
+`=` but cannot contain `;`. Invalid input rejects the whole import.
+
+**Compatibility change.** Cookie names starting with `__Http-` now require
+`Secure` and `HttpOnly`. `__Host-Http-` also requires `Path=/` and no nonempty
+`Domain`. Prefix checks ignore ASCII case. A rejected response cookie is
+discarded, while an invalid manual write or import raises `ERR_INVALID_COOKIE`.
+
+## Attempt limits
+
+Both limits apply to one operation, including all redirect hops and HTTP/3
+fallback. Set either on the client or override it on a request. Each accepts
+integers from 0 to 2,147,483,647. Omitting a limit preserves the ordinary
+address, timeout and delivery rules.
+
+```ts
+const client = createClient({ maxConnectAttempts: 3, maxExtraHttpAttempts: 0 });
+const response = await client.get('https://example.com/', { diagnostics: true });
+await response.bytes();
+// Allow a pooled connection only.
+const next = await client.get('https://example.com/', { maxConnectAttempts: 0 });
+await next.bytes();
+await client.close();
+```
+
+- `maxConnectAttempts` counts each new TCP or QUIC address attempt, including
+  parallel candidates and failed connections. Reusing a connection is free.
+  A shared connection attempt is charged to the initiating operation. This is
+  independent of `maxConnections`, which limits simultaneous pool use.
+- `maxExtraHttpAttempts: 0` prevents another HTTP submission on the same hop.
+  Switching to TCP before the first HTTP submission is still allowed. Each
+  followed redirect gets its own first submission. Raising this limit never
+  authorizes an unsafe replay or causes more retries than the normal policy.
+- A budget that blocks progress yields `ERR_ATTEMPT_LIMIT` with phase `connect`
+  or `headers`. A previous submission may already have reached the server.
+  The delivery policy still returns `ERR_DELIVERY_UNKNOWN` on an ambiguous
+  non-idempotent write. Inspect the result before trying again.
+
+## Request diagnostics
+
+Set `diagnostics: true` on the client or a request. A request can override the
+client with `false`. Collection is off by default.
+
+```ts
+import { createClient, isOmreqError } from 'omreq';
+
+await using client = createClient({ diagnostics: true });
+try {
+  const response = await client.get('https://example.com/');
+  console.log(response.diagnostics);
+  await response.bytes();
+} catch (error) {
+  if (isOmreqError(error)) console.log(error.diagnostics);
+  throw error;
+}
+```
+
+The frozen `RequestDiagnostics` snapshot covers one native operation, including
+redirects. It contains no URL, IP address, headers, cookies, body or error text.
+Only the snapshot has that guarantee. Treat the response, error and its cause
+as private. Failures before native execution, such as invalid options or a
+pre-aborted signal, can have no snapshot.
+
+| Field | Meaning |
+| --- | --- |
+| `connectionAttempts` | `tcpAttempts + quicAttempts`. Each address tried counts, even when attempts overlap or another connection wins the pool race. |
+| `httpAttempts`, `protocols` | Local submissions in order (`http1`, `http2`, `http3`), counted at header serialization or the first HTTP/3 HEADERS write. A submission does not prove the server received or processed the request. |
+| `redirects`, `extraHttpAttempts` | Redirects followed and repeat submissions on the same hop. A new redirect hop has its own first submission. |
+| `fallbackReasons` | Ordered reasons for taking TCP when HTTP/3 was considered. Local pressure (`h3-capacity`), exhausted dial budget (`h3-connect-limit`), connection failure (`h3-connect-failed`), temporary backoff (`h3-backoff`), no stream (`h3-not-sent`), explicit rejection (`h3-rejected`) or replay of an idempotent request (`h3-idempotent`). |
+| `timings.queueMs` | Time spent waiting for native operation admission, summed across hops. |
+| `timings.tcpConnectMs`, `timings.quicConnectMs` | Sums for successful new handshakes. TCP stops before TLS. QUIC includes HTTP/3 setup. Missing when no matching handshake completed, including ordinary reuse. |
+| `timings.firstSendMs`, `timings.headersMs` | Elapsed time from native open to first submission and final response headers. Absent until the event occurs. |
+| `timings.elapsedMs` | Native open to response handoff or failure. Includes inline reads. Later streamed reads and decoding retain the same snapshot. |
+
+Timings are in milliseconds. Overlapping work and elapsed milestones cannot
+be added together. A shared handshake belongs to its initiating operation.
+
 ## Errors
 
 Network, protocol, limit and usage failures reject with an `OmreqError`:
@@ -349,6 +443,8 @@ try {
 | `ERR_DNS`, `ERR_CONNECT`, `ERR_TLS` | name resolution, TCP or TLS failure |
 | `ERR_PROXY` | proxy connection, tunnel or authentication failure |
 | `ERR_HTTP_PROTOCOL` | malformed or reset HTTP exchange |
+| `ERR_DELIVERY_UNKNOWN` | HTTP/3 lost the connection after a non-idempotent request may have reached the server. Check the outcome before retrying. |
+| `ERR_ATTEMPT_LIMIT` | A new connection attempt or repeat HTTP submission would exceed an explicit [attempt limit](#attempt-limits). |
 | `ERR_QUEUE_FULL` | `maxQueuedOperations` reached |
 | `ERR_RESOURCE_LIMIT` | a byte or header limit was exceeded |
 | `ERR_REDIRECT_LIMIT`, `ERR_REDIRECT_DISALLOWED` | redirect policy |
@@ -402,8 +498,19 @@ to resolve the proxy's own host name, or a timeout reaching it, reports `ERR_DNS
 
 ## DNS overrides
 
+Concurrent system address lookups for the same name share work within one
+client. TCP and QUIC apply their own ports to the shared result. The client
+keeps no additional address cache. DNS HTTPS service records have separate
+in-flight lookups and retain their existing per-client expiry policy.
+Cancelling one waiter leaves the others running. Separate clients, including
+clients with different pins, never share pending work.
+
 `resolve` pins host names to addresses, like curl's `--resolve`. The port, `Host` header
-and TLS server name still come from the URL; several addresses are tried in turn.
+and TLS server name still come from the URL. Each pin accepts 1–32 addresses.
+HTTP/3 tries them in order and shares one connection deadline across address
+resolution and all attempts. For unpinned hosts it considers up to 32 DNS results.
+Strict HTTP/3 stops dialing when the request is cancelled. An automatic discovery
+handshake already in progress can finish for other callers.
 
 ```ts
 const client = createClient({
@@ -431,11 +538,25 @@ console.log(res.httpVersion); // '3' when the origin offers HTTP/3, else '2' or 
 console.log(client.getStats().http3Connections);
 ```
 
-When the QUIC handshake fails, or takes longer than 3 seconds (UDP blocked on the network),
-the request goes over TCP instead and the origin stays on TCP for five minutes. The same
-happens when the QUIC connection fails, or the server rejects the request, before the response
-headers arrive: the request is sent again over TCP, unless its body is a stream that cannot be
-replayed. HTTP/3 needs direct UDP, so a client with a `proxy` always uses TCP. `http3: false`
+**Compatibility change in 0.4.0.** A connection loss before response headers no
+longer implies the server rejected the request. For example, the server may have
+created an order even though the connection closed before it could reply.
+
+| HTTP/3 outcome | Automatic mode |
+| --- | --- |
+| QUIC handshake fails or exceeds the smaller of `connectMs` and 3 seconds | Use TCP before sending the request body. |
+| The peer explicitly refuses processing with `H3_REQUEST_REJECTED` | Allow TCP fallback for a replayable request, including `POST`. |
+| Connection lost after dispatch, before any response data | Allow fallback for an idempotent method with a replayable body. For `POST`, `PATCH` or an unknown method, reject with `ERR_DELIVERY_UNKNOWN`. |
+| Response started, deadline expired, operation cancelled or client closed | Stop without another submission. |
+
+Bytes, strings, Blob and FormData can be rebuilt. An async iterable or stream is
+never restarted after dispatch. An `Idempotency-Key` header alone does not change
+the policy. After `ERR_DELIVERY_UNKNOWN` check the operation's result with the
+server. The error does not establish whether it ran. TCP fallback shares the
+original headers and total deadlines. Failed QUIC establishment and a replay
+over TCP put the origin on TCP for five minutes.
+
+HTTP/3 needs direct UDP, so a client with a `proxy` always uses TCP. `http3: false`
 turns it off:
 
 ```ts
@@ -468,7 +589,7 @@ const client = createClient({
   maxActiveOperations: 64, // in-flight requests
   maxQueuedOperations: 256, // waiting for a slot
   maxActivePerOrigin: 32,
-  maxConnections: 256, // TCP sockets
+  maxConnections: 256, // independent limits for TCP and HTTP/3
   maxConnectionsPerOrigin: 32,
   maxBufferedResponseBytes: 64 * 1024 * 1024, // one full read
   maxAggregateBufferedResponseBytes: 128 * 1024 * 1024, // all full reads together
@@ -478,6 +599,19 @@ await client.get('huge', { maxResponseBytes: 100 * 1024 * 1024 }); // bounds str
 ```
 
 Admission is fair across origins (round-robin) and FIFO within one origin.
+
+`maxConnections` caps TCP sockets and, separately, HTTP/3 UDP sockets per client.
+For example, a limit of `1` allows one TCP socket and one QUIC socket at the
+same time. `maxConnectionsPerOrigin` applies to TCP. HTTP/3 multiplexes requests
+to the same origin and endpoint. Active requests, including unread response
+bodies, keep their slot until completion or disposal. Close or consume a response
+before waiting on another origin when using a small limit in strict HTTP/3 mode.
+
+When all HTTP/3 slots are busy, automatic mode may select TCP before sending
+the request. This does not mark the origin as broken. Strict `httpVersion: '3'`
+waits for capacity within the request deadlines and honors cancellation.
+Idle eviction never interrupts a reservation. A draining QUIC endpoint still
+counts toward the socket limit even after it stops accepting requests.
 
 ```ts
 const stats = client.getStats();

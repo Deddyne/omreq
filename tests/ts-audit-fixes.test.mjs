@@ -75,6 +75,57 @@ function compressionRoute(req, res) {
 
 for (const tls of [false, true]) {
   const protocol = tls ? 'H2' : 'H1';
+  test(`B-12: ${protocol} gzip members, truncation, chains and output limits agree for both readers`, async () => {
+    const a = Buffer.alloc(80 * 1024, 0x61),
+      b = big.subarray(0, 80 * 1024);
+    const payload = Buffer.concat([a, b]);
+    const multi = Buffer.concat([zlib.gzipSync(a), zlib.gzipSync(b)]);
+    assert(multi.length > 65536 && multi.length < 100 * 1024);
+    const double = zlib.deflateSync(multi);
+    const triple = zlib.gzipSync(double);
+    const routes = {
+      '/multiple': ['gzip', multi, payload],
+      '/double': ['gzip, deflate', double, payload],
+      '/triple': ['gzip, deflate, gzip', triple, triple],
+      '/unknown': ['gzip, unknown', multi, multi],
+      '/truncated': ['gzip', multi.subarray(0, -4), 'ERR_DECODE'],
+      '/limit': ['gzip', multi, 'ERR_RESOURCE_LIMIT'],
+    };
+    const server = await fixture({
+      tls,
+      route(req, res) {
+        const [coding, wire] = routes[req.url];
+        res.writeHead(200, { 'content-encoding': coding, 'content-length': wire.length });
+        res.write(wire.subarray(0, 37));
+        res.end(wire.subarray(37));
+        return true;
+      },
+    });
+    const c = createClient({ ca: server.ca });
+    try {
+      for (const [path, [coding, wire, expected]] of Object.entries(routes)) {
+        for (const stream of [false, true]) {
+          const r = await c.get(server.url + path, {
+            maxResponseBytes: path === '/limit' ? 100 * 1024 : 512 * 1024,
+          });
+          assert.equal(r.httpVersion, tls ? '2' : '1.1');
+          assert.equal(r.decoded, expected !== wire);
+          assert.equal(r.headers.get('content-encoding'), r.decoded ? null : coding);
+          const read = stream ? collect(r.body) : r.bytes().then((v) => Buffer.from(v));
+          if (typeof expected === 'string') {
+            await assert.rejects(read, { code: expected }, path);
+            assert.equal(r.bodyState, 'errored');
+          } else {
+            assert.deepEqual(await read, expected, path);
+            assert.equal(r.bodyState, 'consumed');
+          }
+        }
+      }
+    } finally {
+      await c.close();
+      await server.close();
+    }
+  });
   test(`B-12: gzip, deflate, br and zstd bodies are decoded for every reader over ${protocol}`, () =>
     withServer(
       async (s) => {
