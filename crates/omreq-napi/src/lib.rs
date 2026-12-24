@@ -77,7 +77,7 @@ fn input_err() -> Error {
 }
 #[napi(catch_unwind)]
 pub fn build_info() -> String {
-    serde_json::json!({"version":env!("CARGO_PKG_VERSION"), "bridgeAbi":serde_json::from_str::<serde_json::Value>(include_str!("../../../bridge.json")).expect("bundled bridge version")["abi"],"nodeApi":8,"engineBuildId":BUILD_ID,"capabilities":CAPABILITIES,"transport":"wreq/0.16.5", "tls":"btls/0.5.6+7c07fbab70c6e9cb6dcae08c4311d2a72119f9b1", "boringSslRevision":"427ec40cc8edc545253289232e885708c409e5ea", "bundledTrustStores":["webpki-root-certs/1.0.12","chromium-roots/0.1.3"], "cookiePslVersion":omreq_core::COOKIE_PSL_VERSION,"stage":"release"}).to_string()
+    serde_json::json!({"version":env!("CARGO_PKG_VERSION"), "bridgeAbi":serde_json::from_str::<serde_json::Value>(include_str!("../../../bridge.json")).expect("bundled bridge version")["abi"],"nodeApi":8,"engineBuildId":BUILD_ID,"capabilities":CAPABILITIES,"transport":"wreq/0.16.5", "tls":"btls/0.5.6+093c8a65d029c95add44c410362fbe350ff1bcca", "boringSslRevision":"427ec40cc8edc545253289232e885708c409e5ea", "bundledTrustStores":["webpki-root-certs/1.0.12","chromium-roots/0.1.3"], "cookiePslVersion":omreq_core::COOKIE_PSL_VERSION,"stage":"release"}).to_string()
 }
 #[napi(catch_unwind)]
 pub fn check_profile(text: String) -> Result<String> {
