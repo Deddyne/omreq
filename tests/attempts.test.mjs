@@ -68,20 +68,26 @@ test('attempt limits: unsuccessful Happy Eyeballs candidates consume the same bu
   const s = await fixture();
   const c = createClient({
     diagnostics: true,
-    resolve: { 'test.invalid': ['127.0.0.2', '127.0.0.1'] },
+    // The fixture listens only on IPv4. An unused 127.0.0.2 alias can time
+    // out on macOS, so use IPv6 loopback for the refused first connection.
+    resolve: { 'test.invalid': ['::1', '127.0.0.1'] },
   });
   const url = s.url.replace('127.0.0.1', 'test.invalid');
   try {
     await assert.rejects(c.get(url, { maxConnectAttempts: 1 }), (e) => {
       assert.equal(e.code, 'ERR_ATTEMPT_LIMIT');
+      assert.equal(e.phase, 'connect');
       assert.equal(e.diagnostics.tcpAttempts, 1);
       assert.equal(e.diagnostics.httpAttempts, 0);
       return true;
     });
+    assert.equal(s.stats.connections, 0);
     assert.equal(s.stats.requests, 0);
     const res = await c.get(url, { maxConnectAttempts: 2 });
     assert.equal(res.diagnostics.connectionAttempts, 2);
+    assert.equal(res.diagnostics.httpAttempts, 1);
     await res.bytes();
+    assert.equal(s.stats.connections, 1);
     assert.equal(s.stats.requests, 1);
   } finally {
     await c.close();
