@@ -49,5 +49,5 @@ wreq = { path = "vendor/wreq" }
 quic = { path = "vendor/quic" }
 quic-proto = { path = "vendor/quic-proto" }
 http3 = { path = "vendor/http3" }
-btls = { git = "https://github.com/0x676e67/btls", rev = "7c07fbab70c6e9cb6dcae08c4311d2a72119f9b1" }
-btls-sys = { git = "https://github.com/0x676e67/btls", rev = "7c07fbab70c6e9cb6dcae08c4311d2a72119f9b1" }
+btls = { git = "https://github.com/0x676e67/btls", rev = "48b7799c7f24646e5bd7916e29b41ae056bdeb3b" }
+btls-sys = { git = "https://github.com/0x676e67/btls", rev = "48b7799c7f24646e5bd7916e29b41ae056bdeb3b" }
