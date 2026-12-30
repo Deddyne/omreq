@@ -10,9 +10,16 @@
     {
       "id": "per-request-tcp-dial-observer",
       "source": "Omreq per-operation diagnostics",
-      "crates": ["wreq 0.16.5"],
+      "crates": [
+        "wreq 0.16.5"
+      ],
       "reason": "Check the dial budget before DNS and pool eviction. Report each address attempt after a shared reservation is acquired and before socket creation. Carry the observer with the connection descriptor, outside the pool key. A reused connection does not retain its creator's observer.",
-      "regressions": ["tests/attempts.test.mjs", "tests/diagnostics.test.mjs", "tests/http3.test.mjs", "tests/proxy.test.mjs"],
+      "regressions": [
+        "tests/attempts.test.mjs",
+        "tests/diagnostics.test.mjs",
+        "tests/http3.test.mjs",
+        "tests/proxy.test.mjs"
+      ],
       "removeWhen": "Qualified upstream supports per-request observation and admission of individual TCP address attempts across pool races."
     },
     {
@@ -143,7 +150,7 @@
   ],
   "tls": {
     "source": "https://github.com/0x676e67/btls",
-    "revision": "7c07fbab70c6e9cb6dcae08c4311d2a72119f9b1",
+    "revision": "48b7799c7f24646e5bd7916e29b41ae056bdeb3b",
     "crates": [
       "btls",
       "btls-sys"

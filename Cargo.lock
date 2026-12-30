@@ -135,7 +135,7 @@ dependencies = [
 [[package]]
 name = "btls"
 version = "0.5.6"
-source = "git+https://github.com/0x676e67/btls?rev=7c07fbab70c6e9cb6dcae08c4311d2a72119f9b1#7c07fbab70c6e9cb6dcae08c4311d2a72119f9b1"
+source = "git+https://github.com/0x676e67/btls?rev=48b7799c7f24646e5bd7916e29b41ae056bdeb3b#48b7799c7f24646e5bd7916e29b41ae056bdeb3b"
 dependencies = [
  "bitflags",
  "btls-sys",
@@ -147,7 +147,7 @@ dependencies = [
 [[package]]
 name = "btls-sys"
 version = "0.5.6"
-source = "git+https://github.com/0x676e67/btls?rev=7c07fbab70c6e9cb6dcae08c4311d2a72119f9b1#7c07fbab70c6e9cb6dcae08c4311d2a72119f9b1"
+source = "git+https://github.com/0x676e67/btls?rev=48b7799c7f24646e5bd7916e29b41ae056bdeb3b#48b7799c7f24646e5bd7916e29b41ae056bdeb3b"
 dependencies = [
  "bindgen",
  "cmake",
